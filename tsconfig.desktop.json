@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "Node16",
+    "moduleDetection": "legacy",
+    "rootDir": "src",
+    "outDir": "dist/desktop",
+    "types": ["node"],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmitOnError": true
+  },
+  "include": ["src/main/**/*.ts", "src/preload.ts"]
+}

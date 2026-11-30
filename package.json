@@ -1,0 +1,54 @@
+{
+  "name": "mailmanager",
+  "productName": "MailManager",
+  "version": "0.1.0",
+  "description": "MailManager desktop mail workspace",
+  "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Nortea575/MailManager.git"
+  },
+  "homepage": "https://github.com/Nortea575/MailManager",
+  "main": "dist/desktop/main/index.js",
+  "scripts": {
+    "dev": "npm run build:desktop && concurrently --kill-others npm:dev:renderer npm:dev:desktop",
+    "dev:renderer": "vite",
+    "dev:desktop": "wait-on --timeout 30000 http-get://127.0.0.1:5173 && electron .",
+    "build:desktop": "tsc -p tsconfig.desktop.json",
+    "build": "npm run build:desktop && tsc -p tsconfig.renderer.json && vite build",
+    "make": "npm run build && electron-forge package --platform=win32 --arch=x64 && electron-builder --config electron-builder.config.cjs --win --x64 --prepackaged out/MailManager-win32-x64 --publish never",
+    "verify:packaged": "node scripts/verify-packaged.cjs"
+  },
+  "devDependencies": {
+    "@electron-forge/cli": "^8.0.1",
+    "@phosphor-icons/react": "^2.1.10",
+    "@types/html-to-text": "^9.0.4",
+    "@types/mailparser": "^3.9.0",
+    "@types/node": "^24.0.0",
+    "@types/nodemailer": "^8.0.2",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/sanitize-html": "^2.16.2",
+    "@types/semver": "^7.8.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "concurrently": "^9.2.1",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "playwright": "^1.65.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "smtp-server": "^3.21.7",
+    "typescript": "5.9.3",
+    "vite": "^8.4.0",
+    "wait-on": "^9.0.3"
+  },
+  "dependencies": {
+    "@azure/msal-node": "^7.2.3",
+    "html-to-text": "^10.0.1",
+    "imapflow": "^2.12.2",
+    "mailparser": "^3.15.0",
+    "nodemailer": "^10.6.1",
+    "sanitize-html": "^2.18.2",
+    "semver": "^7.8.6"
+  }
+}

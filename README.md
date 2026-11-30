@@ -1,0 +1,63 @@
+# MailManager
+
+MailManager 是一款 Windows 多邮箱客户端。它把多个邮箱账号汇集到统一收件箱，让你在同一处查找、阅读和回复邮件，并始终看得见邮件来自哪个账号。
+
+**[下载最新版 · Windows x64](https://github.com/Nortea575/MailManager/releases/latest)**
+
+在发布页的 **Assets** 中下载 `MailManager-*-Windows-x64-Setup.exe`，运行 NSIS 安装程序。
+
+![MailManager 统一收件箱的应用截图](docs/images/mailmanager-inbox.png)
+
+## 主要功能
+
+- 集中管理 QQ 邮箱、网易 163 邮箱、西安交通大学学生邮箱、个人 Outlook.com、Gmail 和其他 IMAP/SMTP 邮箱。同一服务商可以添加多个账号。
+- 在统一收件箱、单账号视图和文件夹之间切换。查看邮件来源账号、正文和附件。
+- 在全部或指定账号中搜索，按发件人、主题、日期和已读状态筛选。查看本机和在线搜索的覆盖范围。
+- 手动撰写、回复和发送邮件。发送前核对发件账号、收件人和附件，回复默认使用原邮件所属账号。
+- 在来源账号中标记已读或未读、归档邮件并移动到可用的文件夹。
+- 在 **设置** 中选择 **白昼** 或 **黑夜** 主题，在 **软件更新** 中手动检查版本并打开稳定版发布页。
+
+## 添加邮箱
+
+启动 MailManager 后，选择 **添加账号**，再选择邮箱服务商。也可以打开 **示例数据**，先用示例邮件体验界面。
+
+| 邮箱 | 连接前需要准备 |
+| --- | --- |
+| QQ 邮箱、网易 163 邮箱 | 在邮箱网页设置中开启 IMAP/SMTP 服务，然后使用邮箱生成的客户端授权码。 |
+| 西安交通大学学生邮箱 | 在学生邮箱中生成客户端专用密码，并在 MailManager 中填写这项专用密码。 |
+| Gmail、个人 Outlook.com | 首次连接时，在 MailManager 中配置本机 OAuth 客户端，再在浏览器里授权。见下方说明。 |
+| 其他邮箱 | 按服务商提供的资料填写 IMAP 和 SMTP 服务器、端口、加密方式和登录信息。 |
+
+### Gmail
+
+1. 在 Google Cloud 项目中启用 **Gmail API**，在 Google Auth Platform 创建 **桌面应用** 类型的 OAuth 客户端。若使用外部测试模式，将要连接的 Gmail 账号加入测试用户。外部测试模式的 Gmail 授权会在七天后到期。 [Google 桌面应用 OAuth 指南](https://developers.google.com/identity/protocols/oauth2/native-app) · [应用受众说明](https://support.google.com/cloud/answer/15549945?hl=en)
+2. 在 MailManager 的 Gmail 添加账号页选择 **配置 OAuth 客户端**，填写客户端 ID。客户端配置中提供密钥时，也将它填入对应字段。
+3. 选择 **打开浏览器授权**，登录要连接的 Gmail 账号并授予所请求的邮箱权限。
+
+### 个人 Outlook.com
+
+1. 在 Microsoft Entra 注册支持 **个人 Microsoft 账号** 的应用。在 **身份验证** 中添加 **移动和桌面应用程序** 平台，登记 `http://localhost`，并启用公共客户端流。 [Microsoft 应用注册指南](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app) · [重定向 URI 设置](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url)
+2. 在 Outlook.com 网页的邮箱设置中开启 IMAP。 [Outlook.com 的 IMAP 设置](https://support.microsoft.com/en-us/outlook/pop-imap-and-smtp-settings-for-outlook-com)
+3. 在 MailManager 的 Outlook 添加账号页配置应用程序（客户端）ID。选择 **打开浏览器授权**，登录要连接的个人 Microsoft 账号。
+
+## 同步和搜索范围
+
+- 本机按账号和已同步文件夹缓存近 30 天、每个文件夹最多 300 封的邮件摘要。正文和附件在打开或保存时从邮箱获取。
+- 本机搜索覆盖已同步的摘要。在线搜索可以查找更早的邮件，每个账号最多返回 100 封。跨账号在线搜索默认查找常用文件夹，跳过垃圾邮件和废纸篓。
+- 某个账号或文件夹无法访问时，在线搜索继续返回其他已检查范围的结果，并标出未检查的范围。已有的本机摘要仍可查看。
+- 你可以重命名、重新授权或移除账号。移除账号会清除本地缓存，服务商上的邮件会保留。
+
+## 从源码运行或打包
+
+构建环境为 Windows x64，需要 Node.js 22.13 或更高版本（含 npm）。在仓库根目录运行以下命令。
+
+```powershell
+npm ci
+npm run dev
+```
+
+运行 `npm run make` 生成 Windows x64 安装程序，输出位于 `out/installer/`。
+
+## 第三方许可
+
+随应用分发的字体和界面资源许可见 [public/licenses](public/licenses/)。

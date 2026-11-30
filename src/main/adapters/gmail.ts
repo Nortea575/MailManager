@@ -1,0 +1,404 @@
+import { simpleParser, type EmailAddress } from 'mailparser';
+import MailComposer from 'nodemailer/lib/mail-composer';
+import { parseHeaderValue } from 'nodemailer/lib/mime-funcs';
+import { inboxFolder, searchLimit, type MailAddress, type MailAttachment, type MailFolder, type MailSearchFilters, type MessageHeader } from '../../shared/mail';
+import { MailError, type AdapterSearchResult, type MailAdapter } from '../adapter';
+
+const gmailApi = 'https://gmail.googleapis.com/gmail/v1/users/me/';
+const allMail: MailFolder = { id: 'gmail:all', name: '全部邮件', kind: 'all', canMoveFrom: false, canMoveTo: false };
+const systemFolders: MailFolder[] = [
+  inboxFolder,
+  { id: 'SENT', name: '已发送', kind: 'sent', canMoveFrom: false, canMoveTo: false },
+  { id: 'DRAFT', name: '草稿', kind: 'drafts', canMoveFrom: false, canMoveTo: false },
+  { id: 'SPAM', name: '垃圾邮件', kind: 'junk', canMoveFrom: false, canMoveTo: false },
+  { id: 'TRASH', name: '废纸篓', kind: 'trash', canMoveFrom: false, canMoveTo: false },
+];
+const spamAndTrash = new Set(['SPAM', 'TRASH']);
+
+interface GmailHeader {
+  name: string;
+  value: string;
+}
+
+interface GmailPartBody {
+  size?: number;
+  attachmentId?: string;
+  data?: string;
+}
+
+interface GmailPart {
+  partId?: string;
+  filename?: string;
+  mimeType: string;
+  headers?: GmailHeader[];
+  body?: GmailPartBody;
+  parts?: GmailPart[];
+}
+
+interface GmailMessage {
+  id: string;
+  threadId: string;
+  labelIds?: string[];
+  internalDate?: string;
+  snippet?: string;
+  payload?: GmailPart;
+}
+
+interface GmailMessagePage {
+  messages?: { id: string }[];
+  nextPageToken?: string;
+}
+
+interface GmailLabel {
+  id: string;
+  name: string;
+  type: 'system' | 'user';
+}
+
+async function gmailRequest<T>(accessToken: string, path: string, body?: object): Promise<T> {
+  const sending = path === 'messages/send';
+  const sendUnknown = '未能确认 Gmail 是否已发送邮件。重试前请先检查 Gmail 的已发送邮件。';
+  let response: Response;
+  try {
+    response = await fetch(`${gmailApi}${path}`, {
+      method: body ? 'POST' : 'GET',
+      headers: body
+        ? { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' }
+        : { Authorization: `Bearer ${accessToken}` },
+      body: body ? JSON.stringify(body) : undefined,
+      redirect: 'error',
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch {
+    throw new MailError('network', sending ? sendUnknown : '无法连接 Gmail，请稍后重试。');
+  }
+
+  if (!response.ok) {
+    if (response.status === 404) throw new MailError('missing', 'Gmail 中找不到指定的邮件、附件或标签。');
+    if (response.status === 401) throw new MailError('auth', 'Gmail 授权已失效，请重新授权。');
+    if (response.status === 403) {
+      const result = await response.json().catch(() => undefined) as
+        { error?: { errors?: { reason?: string }[] } } | undefined;
+      const reason = result?.error?.errors?.[0]?.reason;
+      if (reason === 'accessNotConfigured') {
+        throw new MailError('config', '请在配置此客户端的 Google Cloud 项目中启用 Gmail API。');
+      }
+      if (reason === 'insufficientPermissions') {
+        throw new MailError('auth', '当前 Gmail 授权缺少邮件权限，请重新授权。');
+      }
+      if (reason === 'forbidden') throw new MailError('auth', 'Gmail 拒绝了邮箱访问，请检查授权。');
+    }
+    if (sending && response.status >= 500) throw new MailError('send', sendUnknown);
+    if (sending) throw new MailError('send', 'Gmail 拒绝发送邮件，请检查收件地址和附件大小。');
+    if (body && response.status === 400) throw new MailError('invalid', 'Gmail 无法对这封邮件执行所选的操作。');
+    throw new MailError('network', 'Gmail 暂时无法完成访问，请稍后重试。');
+  }
+
+  try {
+    return await response.json() as T;
+  } catch {
+    throw new MailError('network', sending ? sendUnknown : 'Gmail 返回的响应无法读取，请稍后重试。');
+  }
+}
+
+export async function getGmailAddress(accessToken: string): Promise<string> {
+  const { emailAddress } = await gmailRequest<{ emailAddress?: string }>(accessToken, 'profile?fields=emailAddress');
+  if (!emailAddress) throw new MailError('auth', 'Gmail 未返回已授权的邮箱地址。');
+  return emailAddress;
+}
+
+async function listGmailFolders(accessToken: string): Promise<MailFolder[]> {
+  const { labels = [] } = await gmailRequest<{ labels?: GmailLabel[] }>(accessToken, 'labels?fields=labels(id,name,type)');
+  const ids = new Set(labels.map(({ id }) => id));
+  const custom = labels.filter(({ type }) => type === 'user')
+    .map(({ id, name }): MailFolder => ({ id, name, kind: 'custom', canMoveFrom: true, canMoveTo: true }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+  return [...systemFolders.filter(({ id }) => ids.has(id)), allMail, ...custom];
+}
+
+async function listMessageIds(accessToken: string, query: string, labelId: string | undefined, limit: number) {
+  const ids = new Set<string>();
+  let pageToken: string | undefined;
+  do {
+    const params = new URLSearchParams({
+      maxResults: String(Math.min(limit - ids.size, 500)),
+      fields: 'messages(id),nextPageToken',
+    });
+    if (query) params.set('q', query);
+    if (labelId) params.set('labelIds', labelId);
+    if (labelId && spamAndTrash.has(labelId)) params.set('includeSpamTrash', 'true');
+    if (pageToken) params.set('pageToken', pageToken);
+    const page = await gmailRequest<GmailMessagePage>(accessToken, `messages?${params}`);
+    for (const message of page.messages ?? []) ids.add(message.id);
+    pageToken = page.nextPageToken;
+  } while (pageToken && ids.size < limit);
+  return { ids: [...ids], more: Boolean(pageToken) };
+}
+
+const parsedHeaderNames = new Set(['from', 'subject', 'to', 'cc', 'reply-to', 'message-id', 'references', 'date']);
+
+async function parseHeaders(part?: GmailPart) {
+  const source = (part?.headers ?? [])
+    .filter(({ name }) => parsedHeaderNames.has(name.toLowerCase()))
+    .map(({ name, value }) => `${name}: ${value.replace(/[\r\n]+[ \t]*/g, ' ')}`)
+    .join('\r\n');
+  return simpleParser(`${source}\r\n\r\n`);
+}
+
+function addresses(values: EmailAddress[]): MailAddress[] {
+  return values.flatMap(({ address, name, group }) => group
+    ? addresses(group)
+    : address ? [{ address, name: name || undefined }] : []);
+}
+
+function header(part: GmailPart, name: string) {
+  return part.headers?.find((value) => value.name.toLowerCase() === name)?.value ?? '';
+}
+
+function attachment(part: GmailPart): MailAttachment | undefined {
+  const disposition = parseHeaderValue(header(part, 'content-disposition'));
+  const name = part.filename || disposition.params.filename;
+  const text = part.mimeType === 'text/plain' || part.mimeType === 'text/html';
+  if (!name && disposition.value.toLowerCase() !== 'attachment' && (text || part.mimeType.startsWith('multipart/'))) {
+    return undefined;
+  }
+  return {
+    id: `part:${part.partId ?? ''}`,
+    name: name || '附件',
+    contentType: part.mimeType,
+    size: part.body?.size ?? null,
+  };
+}
+
+function* messageParts(part: GmailPart): Generator<{ part: GmailPart; file?: MailAttachment }> {
+  const file = attachment(part);
+  if (file || !part.parts?.length) {
+    yield { part, file };
+    return;
+  }
+  for (const child of part.parts) yield* messageParts(child);
+}
+
+async function partContent(accessToken: string, messageId: string, part: GmailPart) {
+  const body = part.body;
+  if (body?.attachmentId) {
+    const id = encodeURIComponent(body.attachmentId);
+    const result = await gmailRequest<GmailPartBody>(accessToken, `messages/${encodeURIComponent(messageId)}/attachments/${id}`);
+    return Buffer.from(result.data ?? '', 'base64url');
+  }
+  return Buffer.from(body?.data ?? '', 'base64url');
+}
+
+function decodeText(content: Buffer, part: GmailPart) {
+  const charset = parseHeaderValue(header(part, 'content-type')).params.charset || 'utf-8';
+  try {
+    return new TextDecoder(charset).decode(content);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return content.toString('utf8');
+  }
+}
+
+function searchPhrase(input: string) {
+  const phrase = input.normalize('NFKC').replace(/["\\()[\]{}|:\p{C}]/gu, ' ').trim().replace(/\s+/gu, ' ');
+  if (!phrase) throw new MailError('invalid', 'Gmail 搜索条件需要包含邮箱地址、姓名或主题文字。');
+  return `"${phrase}"`;
+}
+
+async function findMessages(
+  accessToken: string,
+  filters: MailSearchFilters,
+  folder: MailFolder | null,
+  limit: number,
+): Promise<AdapterSearchResult> {
+  const coverage = { checkedFolders: [(folder ?? allMail).name], notCheckedFolders: [] };
+  if (limit <= 0) return { ...coverage, messages: [], limited: false };
+
+  const terms: string[] = [];
+  if (filters.sender) terms.push(`from:${searchPhrase(filters.sender)}`);
+  if (filters.subject) terms.push(`subject:${searchPhrase(filters.subject)}`);
+  if (filters.keyword) {
+    const keyword = searchPhrase(filters.keyword);
+    terms.push(`{from:${keyword} subject:${keyword}}`);
+  }
+  const since = filters.since ? Date.parse(filters.since) : undefined;
+  const before = filters.before ? Date.parse(filters.before) : undefined;
+  if (since !== undefined) terms.push(`after:${Math.floor((since - 1) / 1000)}`);
+  if (before !== undefined) terms.push(`before:${Math.ceil(before / 1000)}`);
+  if (filters.read !== 'all') terms.push(`is:${filters.read}`);
+
+  const query = terms.join(' ');
+  const labelId = folder && folder.kind !== 'all' ? folder.id : undefined;
+  const { ids, more } = await listMessageIds(accessToken, query, labelId, limit);
+  if (!ids.length) return { ...coverage, messages: [], limited: more };
+
+  const [attachments, folders] = await Promise.all([
+    listMessageIds(accessToken, [...terms, 'has:attachment'].join(' '), labelId, ids.length),
+    folder ? Promise.resolve([]) : listGmailFolders(accessToken),
+  ]);
+  const attachedIds = new Set(attachments.ids);
+  const messages: MessageHeader[] = [];
+  const params = new URLSearchParams({
+    format: 'metadata', fields: 'id,labelIds,internalDate,snippet,payload(headers)',
+  });
+  for (const name of ['From', 'Subject', 'Date']) params.append('metadataHeaders', name);
+
+  for (let offset = 0; offset < ids.length; offset += 8) {
+    const batch = await Promise.all(ids.slice(offset, offset + 8).map(async (id): Promise<MessageHeader | null> => {
+      const message = await gmailRequest<GmailMessage>(accessToken, `messages/${encodeURIComponent(id)}?${params}`)
+        .catch((error: unknown) => {
+          if (error instanceof MailError && error.code === 'missing') return null;
+          throw error;
+        });
+      if (!message) return null;
+      const labels = message.labelIds ?? [];
+      if (labelId && !labels.includes(labelId)) return null;
+      if ((!labelId || !spamAndTrash.has(labelId)) && labels.some((label) => spamAndTrash.has(label))) return null;
+
+      const unread = labels.includes('UNREAD');
+      if ((filters.read === 'read' && unread) || (filters.read === 'unread' && !unread)) return null;
+      const parsed = await parseHeaders(message.payload);
+      const received = message.internalDate ? Number(message.internalDate) : parsed.date?.getTime();
+      if (received === undefined || !Number.isFinite(received)) {
+        throw new MailError('network', 'Gmail 返回的邮件缺少有效收件时间。');
+      }
+      if ((since !== undefined && received < since) || (before !== undefined && received >= before)) return null;
+
+      const location = folder ?? folders.find(({ id }) => labels.includes(id)) ?? allMail;
+      return {
+        id,
+        sender: addresses(parsed.from?.value ?? [])[0] ?? { address: '' },
+        subject: parsed.subject ?? '',
+        receivedAt: new Date(received).toISOString(),
+        unread,
+        hasAttachments: attachedIds.has(id),
+        folder: location.name,
+        folderId: location.id,
+        preview: message.snippet,
+      };
+    }));
+    for (const message of batch) if (message) messages.push(message);
+  }
+  return { ...coverage, messages, limited: more };
+}
+
+export function createGmailAdapter(getAccessToken: () => Promise<string>): MailAdapter {
+  const modify = (accessToken: string, id: string, labels: { addLabelIds?: string[]; removeLabelIds?: string[] }) =>
+    gmailRequest(accessToken, `messages/${encodeURIComponent(id)}/modify?fields=id`, labels);
+  const listFolder: MailAdapter['listFolder'] = async (folder, since, limit) => {
+    const result = await findMessages(await getAccessToken(), { since: since.toISOString(), read: 'all' }, folder, limit);
+    return result.messages;
+  };
+
+  return {
+    async test() {
+      await getGmailAddress(await getAccessToken());
+    },
+
+    listInbox(since, limit) {
+      return listFolder(inboxFolder, since, limit);
+    },
+
+    async listFolders() {
+      return listGmailFolders(await getAccessToken());
+    },
+
+    listFolder,
+
+    async search(filters, folder, limit) {
+      return findMessages(await getAccessToken(), filters, folder, Math.min(limit, searchLimit));
+    },
+
+    async setRead(_folderId, id, read) {
+      await modify(await getAccessToken(), id, read ? { removeLabelIds: ['UNREAD'] } : { addLabelIds: ['UNREAD'] });
+    },
+
+    async archive(_folderId, id) {
+      await modify(await getAccessToken(), id, { removeLabelIds: [inboxFolder.id] });
+    },
+
+    async move(folderId, id, targetFolderId) {
+      if (folderId === targetFolderId) return;
+      const accessToken = await getAccessToken();
+      const folders = await listGmailFolders(accessToken);
+      const source = folders.find(({ id }) => id === folderId);
+      const target = folders.find(({ id }) => id === targetFolderId);
+      if (!source?.canMoveFrom || !target?.canMoveTo) {
+        throw new MailError('invalid', 'Gmail 仅支持在收件箱和自建标签之间移动邮件。');
+      }
+      await modify(accessToken, id, { addLabelIds: [targetFolderId], removeLabelIds: [folderId] });
+    },
+
+    async readMessage(id) {
+      const accessToken = await getAccessToken();
+      const message = await gmailRequest<GmailMessage>(accessToken, `messages/${encodeURIComponent(id)}?format=full`);
+      const parsed = await parseHeaders(message.payload);
+      const attachments: MailAttachment[] = [];
+      const text: string[] = [];
+      const html: string[] = [];
+      if (message.payload) {
+        for (const { part, file } of messageParts(message.payload)) {
+          if (file) attachments.push(file);
+          else if (part.mimeType === 'text/plain' || part.mimeType === 'text/html') {
+            const body = decodeText(await partContent(accessToken, id, part), part);
+            (part.mimeType === 'text/html' ? html : text).push(body);
+          }
+        }
+      }
+      const to = parsed.to ? [parsed.to].flat() : [];
+      const cc = parsed.cc ? [parsed.cc].flat() : [];
+      return {
+        text: text.join('\n'),
+        html: html.length ? html.join('\n') : undefined,
+        attachments,
+        recipients: addresses([...to, ...cc].flatMap(({ value }) => value)),
+        replyTo: addresses(parsed.replyTo?.value ?? []),
+        messageId: parsed.messageId,
+        references: typeof parsed.references === 'string' ? [parsed.references] : parsed.references,
+        threadId: message.threadId,
+      };
+    },
+
+    async readAttachment(messageId, attachmentId) {
+      const accessToken = await getAccessToken();
+      const message = await gmailRequest<GmailMessage>(accessToken, `messages/${encodeURIComponent(messageId)}?format=full`);
+      if (message.payload) {
+        for (const { part, file } of messageParts(message.payload)) {
+          if (file?.id === attachmentId) {
+            return { name: file.name, content: await partContent(accessToken, messageId, part) };
+          }
+        }
+      }
+      throw new MailError('missing', 'Gmail 中找不到这个附件。');
+    },
+
+    async send(message) {
+      const accessToken = await getAccessToken();
+      let raw: Buffer;
+      try {
+        const reply = message.reply;
+        const references = [...new Set([...(reply?.references ?? []), ...(reply?.messageId ? [reply.messageId] : [])])];
+        const mime = new MailComposer({
+          from: { ...message.from, name: message.from.name ?? '' },
+          to: message.to,
+          cc: message.cc,
+          bcc: message.bcc,
+          subject: message.subject,
+          text: message.text,
+          inReplyTo: reply?.messageId,
+          references,
+          attachments: message.attachments.map(({ name, path }) => ({ filename: name, path })),
+          disableUrlAccess: true,
+        }).compile();
+        mime.keepBcc = true;
+        raw = await mime.build();
+      } catch {
+        throw new MailError('send', '无法生成 Gmail 邮件，请检查所选附件是否可读。');
+      }
+      await gmailRequest(accessToken, 'messages/send', {
+        raw: raw.toString('base64url'),
+        threadId: message.reply?.messageId ? message.reply.threadId : undefined,
+      });
+    },
+  };
+}
