@@ -91,6 +91,7 @@ export class Workspace {
       ) STRICT;
 
       CREATE INDEX IF NOT EXISTS mail_headers_by_date ON mail_headers (folder_id, received_at DESC);
+      DELETE FROM preferences WHERE key = 'previewEnabled';
     `);
 
     if (this.database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'inbox'").get()) {
@@ -113,7 +114,6 @@ export class Workspace {
     const configured = this.database.prepare('SELECT 1 FROM credentials WHERE account_id = ?');
     return {
       appVersion: app.getVersion(),
-      previewEnabled: this.preference('previewEnabled'),
       theme: this.getTheme(),
       credentialsAvailable,
       accounts: this.getAccounts().map(publicAccount),
@@ -125,15 +125,15 @@ export class Workspace {
   }
 
   getTheme(): MailTheme {
-    return this.preference('lightTheme') ? 'light' : 'dark';
+    return this.database.prepare("SELECT enabled FROM preferences WHERE key = 'lightTheme'").get()?.enabled === 1
+      ? 'light' : 'dark';
   }
 
   setTheme(theme: MailTheme): void {
-    this.setPreference('lightTheme', theme === 'light');
-  }
-
-  setPreviewEnabled(enabled: boolean): void {
-    this.setPreference('previewEnabled', enabled);
+    this.database.prepare(`
+      INSERT INTO preferences (key, enabled) VALUES ('lightTheme', ?)
+      ON CONFLICT (key) DO UPDATE SET enabled = excluded.enabled
+    `).run(Number(theme === 'light'));
   }
 
   getAccounts(): StoredAccount[] {
@@ -161,7 +161,6 @@ export class Workspace {
       `).run(account.id, account.provider, account.name, account.email,
         account.connection && JSON.stringify(account.connection), account.identity);
       this.writeCredential(account.id, ciphertext);
-      this.setPreviewEnabled(false);
     });
   }
 
@@ -298,17 +297,6 @@ export class Workspace {
 
   close(): void {
     this.database.close();
-  }
-
-  private preference(key: 'previewEnabled' | 'lightTheme'): boolean {
-    return this.database.prepare('SELECT enabled FROM preferences WHERE key = ?').get(key)?.enabled === 1;
-  }
-
-  private setPreference(key: 'previewEnabled' | 'lightTheme', enabled: boolean): void {
-    this.database.prepare(`
-      INSERT INTO preferences (key, enabled) VALUES (?, ?)
-      ON CONFLICT (key) DO UPDATE SET enabled = excluded.enabled
-    `).run(key, Number(enabled));
   }
 
   private transaction(work: () => void): void {

@@ -17,12 +17,6 @@ export function registerIpc(
     requireWorkspaceFrame(event);
     return workspace.getState();
   });
-  ipcMain.handle('workspace:set-preview', (event, enabled: unknown) => {
-    requireWorkspaceFrame(event);
-    if (typeof enabled !== 'boolean') throw new TypeError('Expected a boolean preview setting.');
-    workspace.setPreviewEnabled(enabled);
-  });
-
   const on = <T>(channel: string, action: (...args: unknown[]) => T | Promise<T>) => {
     ipcMain.handle(channel, async (event, ...args: unknown[]): Promise<MailResult<T>> => {
       requireWorkspaceFrame(event);

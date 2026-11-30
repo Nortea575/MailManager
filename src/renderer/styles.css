@@ -36,6 +36,10 @@
   --scroll-thumb: #3a3e41;
   --menu-scrim: rgb(0 0 0 / 58%);
   --dialog-scrim: rgb(0 0 0 / 65%);
+  --motion-feedback: 120ms;
+  --motion-view: 170ms;
+  --motion-overlay: 210ms;
+  --motion-arrival: cubic-bezier(.16, 1, .3, 1);
   --sidebar-width: 224px;
   --list-width: 396px;
   --caption-width: 146px;
@@ -75,8 +79,15 @@
 *, *::before, *::after { box-sizing: border-box; }
 body, h1, h2, h3, p { margin: 0; }
 button, input, select, textarea { font: inherit; color: inherit; }
-button { border: 0; background: none; cursor: pointer; }
+button {
+  border: 0;
+  background: none;
+  cursor: pointer;
+  transition: background-color var(--motion-feedback) ease-out, border-color var(--motion-feedback) ease-out,
+    color var(--motion-feedback) ease-out, opacity var(--motion-feedback) ease-out, translate 80ms ease-out;
+}
 button:disabled, button[aria-disabled='true'] { cursor: default; }
+button:active:not(:disabled, [aria-disabled='true'], .menu-scrim) { opacity: .78; }
 button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 ::selection { background: var(--action); color: var(--on-action); }
 
@@ -128,6 +139,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
   border-radius: 7px;
   background: var(--surface);
   color: var(--muted);
+  transition: border-color var(--motion-feedback) ease-out;
 }
 
 .search-field:focus-within { border-color: var(--accent); }
@@ -141,7 +153,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 .title-actions { display: flex; align-items: center; gap: 7px; }
 .settings-button { width: 30px; height: 30px; }
 
-.preview-switch, .primary-button {
+.primary-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -154,25 +166,9 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
   white-space: nowrap;
 }
 
-.preview-switch { padding: 3px 12px; min-height: 29px; font-size: 13px; }
-.preview-switch[aria-checked='false'] { border-color: var(--control-line); background: var(--surface); color: var(--body); }
-.preview-switch:disabled, .preview-switch[aria-disabled='true'], .primary-button:disabled { opacity: .62; }
-.preview-switch[aria-checked='true']:hover, .primary-button:hover { background: var(--action-hover); }
-.preview-switch[aria-checked='false']:hover { background: var(--raised); }
-.preview-switch[aria-checked='true']:focus-visible, .primary-button:focus-visible { outline-color: var(--on-action); }
-
-.switch-track {
-  display: flex;
-  align-items: center;
-  width: 19px;
-  height: 11px;
-  padding: 1px;
-  border: 1px solid currentColor;
-  border-radius: 999px;
-}
-
-.switch-track span { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
-.preview-switch[aria-checked='true'] .switch-track { justify-content: flex-end; }
+.primary-button:disabled { opacity: .62; }
+.primary-button:hover:not(:disabled) { background: var(--action-hover); }
+.primary-button:focus-visible { outline-color: var(--on-action); }
 
 /* The three panes share one window grid: 224px + 396px + the remaining width. */
 .workspace {
@@ -225,10 +221,11 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
   border-radius: 7px;
   background: var(--surface);
   color: var(--text);
-  font: 650 13px/1 var(--heading-font);
 }
 
-.account-mark-number { font-size: 11px; letter-spacing: -.035em; }
+.provider-logo { display: block; flex: none; width: 20px; height: 20px; object-fit: contain; }
+.provider-logo[data-provider='xjtu'] { border-radius: 50%; }
+:is(.message-source, .reading-location) .provider-logo { width: 16px; height: 16px; }
 .account-name { display: flex; flex: 1; min-width: 0; flex-direction: column; font-size: 13px; line-height: 1.4; }
 .account-name span, .account-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .account-name small { margin-top: 3px; color: var(--muted); font-size: 11px; }
@@ -409,7 +406,6 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
   .menu-button { display: grid; width: 29px; height: 32px; font-size: 20px; }
   .search-field { width: 100%; margin-left: 0; padding: 0 7px; gap: 5px; }
   .search-field kbd { display: none; }
-  .preview-switch { padding-inline: 8px; gap: 5px; }
   .workspace { display: flex; }
   .mail-list, .reading-pane { width: 100%; }
   .sidebar { display: none; }
@@ -507,6 +503,7 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 }
 .dialog-header { top: 0; justify-content: space-between; border-bottom: 1px solid var(--line); }
 .dialog-header h2 { font: 640 22px/1.3 var(--heading-font); letter-spacing: -.03em; }
+.dialog-header h2:focus { outline: none; }
 .dialog-close { width: 32px; height: 32px; }
 .dialog-body { display: grid; gap: 14px; padding: 19px 23px 23px; }
 .dialog-body > button { justify-self: start; }
@@ -586,15 +583,14 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 .search-folder-toggle { display: flex; width: fit-content; align-items: center; gap: 7px; color: var(--body); font-size: 13px; cursor: pointer; }
 .search-folder-toggle input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
 .search-folder-toggle input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.search-spinner { animation: search-progress 900ms linear infinite; }
 @keyframes search-progress { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .search-spinner { animation: none; } }
 
 .search-coverage { padding: 10px 23px; border-bottom: 1px solid var(--line); background: var(--surface); color: var(--body); font-size: 12px; }
 .search-coverage > p { margin-bottom: 5px; }
 .search-coverage summary { display: flex; align-items: center; gap: 6px; padding: 2px 0; border-radius: 3px; cursor: pointer; list-style: none; color: var(--accent); }
 .search-coverage summary::-webkit-details-marker { display: none; }
 .search-coverage summary .coverage-count { margin-left: auto; color: var(--muted); text-align: right; }
+.search-coverage summary svg { transition: transform var(--motion-feedback) var(--motion-arrival); }
 .search-coverage details[open] summary svg { transform: rotate(180deg); }
 .search-coverage ul { display: grid; gap: 8px; padding: 9px 0 0; margin: 5px 0 0; border-top: 1px solid var(--line); list-style: none; }
 .search-coverage li { overflow-wrap: anywhere; }
@@ -652,3 +648,43 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
   .server-fields { grid-template-columns: minmax(0, 1fr) 85px; }
   .server-fields label:first-of-type { grid-column: 1 / -1; }
 }
+
+@media (prefers-reduced-motion: no-preference) {
+  button:active:not(:disabled, [aria-disabled='true'], .menu-scrim) { translate: 0 1px; }
+  .mail-list-content, .search-filters, .search-coverage details[open] ul {
+    animation: mail-context-in var(--motion-view) var(--motion-arrival);
+  }
+  .reading-scroll[data-message-ready='true'] .message-detail {
+    animation: mail-detail-in var(--motion-view) var(--motion-arrival);
+  }
+  .mail-dialog[open] { animation: mail-dialog-in var(--motion-overlay) var(--motion-arrival); }
+  .mail-dialog[open]::backdrop, .menu-scrim { animation: mail-dim-in var(--motion-view) ease-out; }
+  .search-spinner { animation: search-progress 900ms linear infinite; }
+}
+
+@media (max-width: 1099px) and (prefers-reduced-motion: no-preference) {
+  .workspace { overflow-x: clip; }
+  .workspace[data-compact-detail='true'] .reading-pane { --pane-origin: 8px; }
+  .workspace[data-returning-to-list='true'] .mail-list { --pane-origin: -8px; }
+  .workspace[data-compact-detail='true'] .reading-pane,
+  .workspace[data-returning-to-list='true'] .mail-list {
+    animation: mail-compact-pane-in var(--motion-overlay) var(--motion-arrival);
+  }
+  .reading-scroll[data-message-ready='true'] .message-detail { animation-name: mail-context-in; }
+}
+
+@media (max-width: 620px) and (prefers-reduced-motion: no-preference) {
+  .workspace[data-menu-open='true'] .sidebar { animation: mail-menu-in var(--motion-overlay) var(--motion-arrival); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --motion-feedback: 0ms; }
+  button { transition: none; }
+}
+
+@keyframes mail-context-in { from { opacity: .68; } }
+@keyframes mail-detail-in { from { opacity: .68; translate: 0 3px; } }
+@keyframes mail-compact-pane-in { from { opacity: .8; translate: var(--pane-origin) 0; } }
+@keyframes mail-dialog-in { from { opacity: .8; translate: 0 5px; } }
+@keyframes mail-menu-in { from { opacity: .75; translate: -9px 0; } }
+@keyframes mail-dim-in { from { opacity: 0; } }

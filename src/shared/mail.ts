@@ -159,7 +159,6 @@ export interface AppUpdateInfo {
 
 export interface WorkspaceState {
   appVersion: string;
-  previewEnabled: boolean;
   theme: MailTheme;
   credentialsAvailable: boolean;
   accounts: MailAccount[];
@@ -168,7 +167,6 @@ export interface WorkspaceState {
 
 export interface MailBridge {
   getWorkspace(): Promise<WorkspaceState>;
-  setPreviewEnabled(enabled: boolean): Promise<void>;
   setTheme(theme: MailTheme): Promise<MailResult<null>>;
   checkForUpdates(): Promise<MailResult<AppUpdateInfo>>;
   openUpdateChannel(): Promise<MailResult<null>>;

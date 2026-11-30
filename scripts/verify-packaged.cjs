@@ -30,7 +30,7 @@ async function withApp(userData, caFile, use) {
     const page = await app.firstWindow();
     const pageErrors = [];
     page.on('pageerror', (error) => pageErrors.push(error.message));
-    await page.getByRole('switch', { name: '示例数据' }).waitFor();
+    await page.getByRole('navigation', { name: '邮件视图' }).waitFor({ state: 'attached' });
     try {
       await use(page, app);
     } catch (error) {
@@ -119,9 +119,12 @@ async function verify() {
 
     await withApp(profile, caFile, async (page, app) => {
       await button(page, '添加账号').first().waitFor();
+      await page.getByText('连接你的第一个邮箱', { exact: true }).waitFor();
+      assert.equal(await page.getByRole('switch', { name: '示例数据' }).count(), 0);
+      assert.equal(await page.evaluate(() => 'setPreviewEnabled' in window.mailManager), false);
       const initial = await page.evaluate(() => window.mailManager.getWorkspace());
       const appVersion = await app.evaluate(({ app }) => app.getVersion());
-      assert.deepEqual(initial, { appVersion, previewEnabled: false, theme: 'dark', credentialsAvailable: true, accounts: [], oauthConfigured: { gmail: false, outlook: false } });
+      assert.deepEqual(initial, { appVersion, theme: 'dark', credentialsAvailable: true, accounts: [], oauthConfigured: { gmail: false, outlook: false } });
       await chooseTheme(page, app, 'light');
       if (process.env.MAILMANAGER_CAPTURE_DIR) {
         await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '空工作台.png') });
@@ -234,6 +237,7 @@ async function verify() {
       assert.equal(databaseBytes.includes(first.credential.smtpPassword), false);
 
       persisted.exec(`
+        INSERT INTO preferences (key, enabled) VALUES ('previewEnabled', 1);
         CREATE TABLE inbox (
           account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
           id TEXT NOT NULL, received_at TEXT NOT NULL, header TEXT NOT NULL,
@@ -335,6 +339,7 @@ async function verify() {
 
     const after = new DatabaseSync(dbPath, { readOnly: true });
     try {
+      assert.equal(after.prepare("SELECT 1 FROM preferences WHERE key = 'previewEnabled'").get(), undefined);
       assert.equal(after.prepare('SELECT 1 FROM credentials WHERE account_id = ?').get(firstId), undefined);
       assert.equal(after.prepare('SELECT 1 FROM mail_headers WHERE account_id = ?').get(firstId), undefined);
       assert.ok(after.prepare('SELECT 1 FROM credentials WHERE account_id = ?').get(secondId));

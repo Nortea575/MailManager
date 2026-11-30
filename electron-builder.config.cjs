@@ -16,6 +16,7 @@ module.exports = {
     "signAndEditExecutable": false
   },
   "nsis": {
+    "include": "installer/desktop-shortcut.nsh",
     "oneClick": false,
     "perMachine": false,
     "allowElevation": false,

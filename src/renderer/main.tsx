@@ -3,7 +3,6 @@ import {
   ArrowBendUpLeftIcon,
   ArrowsClockwiseIcon,
   ArrowLeftIcon,
-  CaretDownIcon,
   CaretRightIcon,
   EnvelopeSimpleOpenIcon,
   FunnelSimpleIcon,
@@ -32,9 +31,7 @@ import type {
 } from '../shared/mail';
 import { AccountDialog } from './account-dialog';
 import { ComposeDialog } from './compose-dialog';
-import { accounts, messages } from './examples';
-import type { AccountId, FolderId, Message } from './examples';
-import { AccountStatus, accountStatuses, mailConnectionIssue, mailError, mailRequest, ProviderMark, providers } from './mail-ui';
+import { AccountStatus, accountStatuses, mailConnectionIssue, mailError, mailRequest, ProviderMark } from './mail-ui';
 import { MessageActions } from './message-actions';
 import type { MessageAction } from './message-actions';
 import { PreferencesDialog } from './preferences-dialog';
@@ -48,12 +45,6 @@ declare global {
   }
 }
 
-const folders = {
-  inbox: { name: '收件箱', Icon: TrayIcon },
-  archived: { name: '已归档', Icon: ArchiveBoxIcon },
-  sent: { name: '已发送', Icon: PaperPlaneTiltIcon },
-};
-
 const folderIcons = {
   inbox: TrayIcon,
   archive: ArchiveBoxIcon,
@@ -65,10 +56,7 @@ const folderIcons = {
   custom: FolderSimpleIcon,
 };
 
-const accountIds = Object.keys(accounts) as AccountId[];
-const folderIds = Object.keys(folders) as FolderId[];
 const detailBreakpoint = '(max-width: 1099px)';
-const sampleDay = messages[0].sentAt.slice(0, 10);
 const shortTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
   hour: '2-digit',
@@ -78,12 +66,6 @@ const shortTime = new Intl.DateTimeFormat('zh-CN', {
 const shortDate = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
   month: 'numeric',
-  day: 'numeric',
-});
-const fullDate = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai',
-  year: 'numeric',
-  month: 'long',
   day: 'numeric',
 });
 const dayKey = new Intl.DateTimeFormat('en-CA', {
@@ -110,9 +92,9 @@ type Row = {
   unread: boolean;
   preview?: string;
   hasAttachments: boolean;
-  source: { name: string; provider: string; email?: string };
+  source: MailAccount;
   folder: string;
-  message: Message | MailSummary;
+  message: MailSummary;
 };
 
 function messageKey(message: MailSummary) {
@@ -123,14 +105,6 @@ function localSearchBoundary(value: string, nextDay = false) {
   const boundary = new Date(value + 'T00:00:00+08:00');
   if (nextDay) boundary.setUTCDate(boundary.getUTCDate() + 1);
   return boundary.toISOString();
-}
-
-function AccountMark({ account }: { account: AccountId }) {
-  return (
-    <span className={account === 'netease' ? 'account-mark account-mark-number' : 'account-mark'} aria-hidden="true">
-      {accounts[account].mark}
-    </span>
-  );
 }
 
 function EmptyState({ title, children, action }: { title: string; children?: ReactNode; action?: ReactNode }) {
@@ -146,10 +120,7 @@ function EmptyState({ title, children, action }: { title: string; children?: Rea
 function App() {
   const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
   const [loadingError, setLoadingError] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [savingError, setSavingError] = useState(false);
   const [account, setAccount] = useState<string | null>(null);
-  const [folder, setFolder] = useState<FolderId>('inbox');
   const [realFolderId, setRealFolderId] = useState(inboxFolderId);
   const [accountFolders, setAccountFolders] = useState<Record<string, AccountFolders>>({});
   const [restrictFolder, setRestrictFolder] = useState(false);
@@ -164,6 +135,7 @@ function App() {
   const [endDate, setEndDate] = useState('');
   const [selectedId, setSelectedId] = useState('');
   const [mobileDetail, setMobileDetail] = useState(false);
+  const [returningToList, setReturningToList] = useState(false);
   const [compactLayout, setCompactLayout] = useState(() => window.matchMedia(detailBreakpoint).matches);
   const [menuOpen, setMenuOpen] = useState(false);
   const [accountDialog, setAccountDialog] = useState<'providers' | 'accounts' | null>(null);
@@ -186,31 +158,24 @@ function App() {
   const selectedRowRef = useRef<HTMLButtonElement>(null);
   const detailRef = useRef<HTMLHeadingElement>(null);
 
-  const previewEnabled = workspace?.previewEnabled ?? null;
   const realAccounts = new Map(workspace?.accounts.map((item) => [item.id, item]));
-  const hasRealAccounts = previewEnabled === false && realAccounts.size > 0;
-  const syncTargets = previewEnabled === false && workspace ? workspace.accounts.filter(({ id }) => account === null || account === id) : [];
+  const hasRealAccounts = realAccounts.size > 0;
+  const syncTargets = workspace?.accounts.filter(({ id }) => account === null || account === id) ?? [];
   const currentInbox = inbox?.scope === account && inbox.folderId === realFolderId ? inbox : null;
-  const visiblePreview = previewEnabled ? messages.filter((message) => account === null || message.account === account) : [];
   const today = dayKey.format(new Date());
   const activeAccount = account === null ? undefined : realAccounts.get(account);
   const currentFolders = activeAccount ? accountFolders[activeAccount.id] : undefined;
   const visibleFolders = currentFolders?.items.length ? currentFolders.items : [inboxFolder];
   const currentFolderMeta = visibleFolders.find(({ id }) => id === realFolderId);
-  const currentFolder = previewEnabled ? folders[folder].name : currentFolderMeta?.name ?? realFolderId;
-  const accountScope = previewEnabled
-    ? account === null ? accountIds.length + ' 个示例账号' : accounts[account as AccountId].name
-    : activeAccount?.name ?? (realAccounts.size + ' 个邮箱账号');
+  const currentFolder = currentFolderMeta?.name ?? realFolderId;
+  const accountScope = activeAccount?.name ?? (realAccounts.size + ' 个邮箱账号');
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const searched = !!(terms.length || startDate || endDate);
+  const listViewKey = JSON.stringify(online ? [online.id, online.state] : [account, realFolderId, readFilter, searched]);
   const onlineFolderId = activeAccount && realFolderId !== inboxFolderId && restrictFolder ? realFolderId : null;
   const onlineResults = online?.state === 'ready' ? online.result : undefined;
   const displayMessages = online ? onlineResults?.messages ?? [] : currentInbox?.rows ?? [];
-  const scopedRows: Row[] = previewEnabled ? visiblePreview.filter((message) => message.folder === folder).map((message) => ({
-    key: message.id, sender: message.sender.name, address: message.sender.address, subject: message.subject,
-    receivedAt: message.sentAt, unread: message.unread, preview: message.preview, hasAttachments: !!message.attachment,
-    source: accounts[message.account], folder: currentFolder, message,
-  })) : displayMessages.flatMap((message) => {
+  const scopedRows: Row[] = displayMessages.flatMap((message) => {
     const source = realAccounts.get(message.accountId);
     if (!source) return [];
     return [{
@@ -222,7 +187,7 @@ function App() {
       unread: message.unread,
       preview: message.preview,
       hasAttachments: message.hasAttachments,
-      source: { name: source.name, provider: providers[source.provider].name, email: source.email },
+      source,
       folder: message.folderId === inboxFolderId ? inboxFolder.name : message.folder,
       message,
     }];
@@ -230,9 +195,7 @@ function App() {
   const matches = scopedRows.filter((row) => {
     if (online) return true;
     let searchable = row.sender + ' ' + row.address + ' ' + row.subject;
-    if ('account' in row.message) {
-      searchable += ' ' + [row.source.name, row.source.provider, row.preview, ...row.message.body, ...(row.message.items ?? []), row.message.signoff].join(' ');
-    } else if (searchField === 'sender') {
+    if (searchField === 'sender') {
       searchable = row.sender + ' ' + row.address;
     } else if (searchField === 'subject') {
       searchable = row.subject;
@@ -245,7 +208,7 @@ function App() {
   const unreadCount = matches.filter((row) => row.unread).length;
   const rows = online ? matches : matches.filter((row) => readFilter === 'all' || row.unread === (readFilter === 'unread'));
   const selected = rows.find((row) => row.key === selectedId) ?? rows[0];
-  const selectedMessage = selected && 'accountId' in selected.message ? selected.message : undefined;
+  const selectedMessage = selected?.message;
   const liveSelection = !compactLayout || mobileDetail ? selectedMessage : undefined;
   const detailKey = liveSelection ? selected.key : undefined;
   const detailAccountId = liveSelection?.accountId;
@@ -259,11 +222,9 @@ function App() {
   const selectedSource = selectedMessage
     ? accountFolders[selectedMessage.accountId]?.items.find(({ id }) => id === selectedMessage.folderId)
     : undefined;
-  const CurrentFolderIcon = previewEnabled ? folders[folder].Icon
-    : folderIcons[selectedSource?.kind ?? (selectedMessage?.folderId === inboxFolderId ? 'inbox' : 'custom')];
+  const CurrentFolderIcon = folderIcons[selectedSource?.kind ?? (selectedMessage?.folderId === inboxFolderId ? 'inbox' : 'custom')];
   const compactReaderOpen = mobileDetail && selected !== undefined;
-  const inboxUnreadCount = previewEnabled ? visiblePreview.filter((message) => message.folder === 'inbox' && message.unread).length
-    : (currentInbox?.rows ?? []).filter((row) => row.unread && row.folderId === inboxFolderId).length;
+  const inboxUnreadCount = (currentInbox?.rows ?? []).filter((row) => row.unread && row.folderId === inboxFolderId).length;
   const syncBusy = syncing.some((item) => item.folderId === realFolderId && syncTargets.some(({ id }) => id === item.accountId));
   const syncName = realFolderId === inboxFolderId ? '同步收件箱' : '同步文件夹';
   const unavailable = syncTargets.filter((item) => item.status !== 'ready' || item.syncError);
@@ -314,21 +275,21 @@ function App() {
   }, [theme]);
 
   useEffect(() => {
-    if (!previewEnabled && activeAccount && !currentFolders) loadFolders(activeAccount.id);
+    if (activeAccount && !currentFolders) loadFolders(activeAccount.id);
     if (detailAccountId && !detailFolders) loadFolders(detailAccountId);
-  }, [previewEnabled, activeAccount, currentFolders, detailAccountId, detailFolders, loadFolders]);
+  }, [activeAccount, currentFolders, detailAccountId, detailFolders, loadFolders]);
 
   useEffect(() => {
     function focusSearch(event: KeyboardEvent) {
       if (event.defaultPrevented || accountDialog || compose || preferencesOpen || document.querySelector('dialog[open]')) return;
-      if ((previewEnabled || hasRealAccounts) && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      if (hasRealAccounts && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         searchRef.current?.focus();
       }
     }
     window.addEventListener('keydown', focusSearch);
     return () => window.removeEventListener('keydown', focusSearch);
-  }, [previewEnabled, hasRealAccounts, accountDialog, compose, preferencesOpen]);
+  }, [hasRealAccounts, accountDialog, compose, preferencesOpen]);
 
   useEffect(() => {
     const query = window.matchMedia(detailBreakpoint);
@@ -385,6 +346,7 @@ function App() {
   function resetList() {
     setSelectedId('');
     setMobileDetail(false);
+    setReturningToList(false);
     listRef.current?.scrollTo(0, 0);
   }
 
@@ -397,12 +359,6 @@ function App() {
   function closeMenu() {
     setMenuOpen(false);
     menuRef.current?.focus();
-  }
-
-  function chooseFolder(nextFolder: FolderId) {
-    setFolder(nextFolder);
-    resetList();
-    if (menuOpen) closeMenu();
   }
 
   function chooseAccount(nextAccount: string | null) {
@@ -463,38 +419,15 @@ function App() {
     }
   }
 
-  async function changePreview(enabled: boolean) {
-    setSaving(true);
-    setSavingError(false);
-    try {
-      await window.mailManager.setPreviewEnabled(enabled);
-      setWorkspace((current) => current && { ...current, previewEnabled: enabled });
-      setAccount(null);
-      setFolder('inbox');
-      setRealFolderId(inboxFolderId);
-      setRestrictFolder(false);
-      setQuery('');
-      setReadFilter('all');
-      setSearchField('all');
-      setStartDate('');
-      setEndDate('');
-      setFiltersOpen(false);
-      setMenuOpen(false);
-      showLocalResults();
-    } catch {
-      setSavingError(true);
-    } finally {
-      setSaving(false);
-    }
-  }
-
   function openMessage(row: Row) {
     setSelectedId(row.key);
     setMobileDetail(true);
+    setReturningToList(false);
   }
 
   function returnToList() {
     setMobileDetail(false);
+    setReturningToList(true);
     requestAnimationFrame(() => selectedRowRef.current?.focus());
   }
 
@@ -598,7 +531,7 @@ function App() {
     <div className="app">
       <header className="titlebar">
         <div className="brand">
-          {previewEnabled !== null && (
+          {workspace && (
             <button type="button" className="menu-button icon-button" aria-label="邮箱导航" aria-expanded={menuOpen}
               aria-controls="navigation" ref={menuRef} onClick={() => setMenuOpen(!menuOpen)}>
               {menuOpen ? <XIcon aria-hidden="true" /> : <ListIcon aria-hidden="true" />}
@@ -610,7 +543,7 @@ function App() {
         <div className="search-field" role="search">
           <MagnifyingGlassIcon size={16} aria-hidden="true" />
           <input ref={searchRef} type="search" aria-label="搜索邮件" placeholder="搜索邮件" value={query}
-            disabled={!previewEnabled && !hasRealAccounts} onChange={(event) => changeQuery(event.currentTarget.value)}
+            disabled={!hasRealAccounts} onChange={(event) => changeQuery(event.currentTarget.value)}
             onKeyDown={(event) => { if (event.key === 'Escape') clearSearch(); }} />
           {query ? (
             <button className="icon-button clear-search" type="button" aria-label="清除搜索" onClick={clearSearch}>
@@ -619,12 +552,6 @@ function App() {
           ) : <kbd aria-hidden="true">Ctrl K</kbd>}
         </div>
         <div className="title-actions">
-          <button type="button" className="preview-switch" role="switch" aria-checked={previewEnabled === true}
-            disabled={previewEnabled === null || saving} aria-busy={saving || undefined}
-            onClick={() => void changePreview(!previewEnabled)}>
-            <span className="switch-track" aria-hidden="true"><span /></span>
-            示例数据
-          </button>
           <button type="button" className="icon-button settings-button" aria-label="设置" title="设置"
             ref={settingsRef} onClick={() => setPreferencesOpen(true)}>
             <GearSixIcon size={19} aria-hidden="true" />
@@ -632,33 +559,21 @@ function App() {
         </div>
       </header>
 
-      <main className="workspace" data-compact-detail={compactReaderOpen} data-menu-open={menuOpen}
-        aria-busy={previewEnabled === null && !loadingError}>
+      <main className="workspace" data-compact-detail={compactReaderOpen} data-returning-to-list={returningToList} data-menu-open={menuOpen}
+        aria-busy={workspace === null && !loadingError}>
         {menuOpen && <button type="button" className="menu-scrim" tabIndex={-1} aria-label="关闭导航" onClick={closeMenu} />}
         <aside ref={navigationRef} id="navigation" className="sidebar" aria-label="邮箱导航" onKeyDown={(event) => {
           if (event.key === 'Escape' && menuOpen) closeMenu();
         }}>
-          {previewEnabled !== null && (
+          {workspace && (
             <nav aria-label="邮件视图">
-              {!previewEnabled && hasRealAccounts && <button type="button" className="primary-button compose-button" onClick={() => {
+              {hasRealAccounts && <button type="button" className="primary-button compose-button" onClick={() => {
                 if (menuOpen) closeMenu();
                 setCompose({});
               }}><PencilSimpleIcon size={16} aria-hidden="true" />写邮件</button>}
               <div className="nav-group">
                 <h2>文件夹</h2>
-                {previewEnabled ? folderIds.map((id) => {
-                  const { Icon, name } = folders[id];
-                  return (
-                    <button type="button" className="navigation-row" key={id} aria-current={folder === id ? 'page' : undefined}
-                      onClick={() => chooseFolder(id)}>
-                      <Icon size={18} aria-hidden="true" />
-                      <span className="navigation-name">{name}</span>
-                      {id === 'inbox' && inboxUnreadCount > 0 && (
-                        <span className="nav-count" aria-label={inboxUnreadCount + ' 封未读'}>{inboxUnreadCount}</span>
-                      )}
-                    </button>
-                  );
-                }) : visibleFolders.map((item) => {
+                {visibleFolders.map((item) => {
                   const Icon = folderIcons[item.kind];
                   return (
                     <button type="button" className="navigation-row" key={item.id} aria-label={item.name}
@@ -669,33 +584,28 @@ function App() {
                     </button>
                   );
                 })}
-                {!previewEnabled && currentFolders?.loading && currentFolders.items.length === 0 &&
+                {currentFolders?.loading && currentFolders.items.length === 0 &&
                   <p className="sidebar-empty" role="status">正在读取文件夹…</p>}
-                {!previewEnabled && currentFolders?.error && activeAccount &&
+                {currentFolders?.error && activeAccount &&
                   <p className="sidebar-empty folder-error" role="status">{currentFolders.error}{' '}
                     <button className="text-button" type="button" onClick={() => loadFolders(activeAccount.id)}>重试</button>
                   </p>}
               </div>
               <div className="nav-group">
                 <div className="nav-heading">
-                  <h2>{previewEnabled ? '示例账号' : '邮箱账号'}</h2>
-                  {!previewEnabled && hasRealAccounts && <button type="button" className="icon-button manage-button"
+                  <h2>邮箱账号</h2>
+                  {hasRealAccounts && <button type="button" className="icon-button manage-button"
                     aria-label="管理账号" title="管理账号" onClick={() => {
                       if (menuOpen) closeMenu();
                       setAccountDialog('accounts');
                     }}><GearSixIcon size={17} aria-hidden="true" /></button>}
                 </div>
-                {(previewEnabled || hasRealAccounts) && (
+                {hasRealAccounts && (
                   <button type="button" className="navigation-row" aria-pressed={account === null} onClick={() => chooseAccount(null)}>
                     <StackIcon size={18} aria-hidden="true" /><span className="navigation-name">所有账号</span>
                   </button>
                 )}
-                {previewEnabled ? accountIds.map((id) => (
-                  <button className="account-row" type="button" key={id} aria-pressed={account === id} onClick={() => chooseAccount(id)}>
-                    <AccountMark account={id} />
-                    <span className="account-name"><span>{accounts[id].name}</span><small>{accounts[id].provider}</small></span>
-                  </button>
-                )) : workspace?.accounts.map((item) => (
+                {workspace.accounts.map((item) => (
                   <button className="account-row real-account-row" type="button" key={item.id} aria-pressed={account === item.id}
                     title={item.email + ' · ' + accountStatuses[item.status]} onClick={() => chooseAccount(item.id)}>
                     <ProviderMark provider={item.provider} />
@@ -704,7 +614,7 @@ function App() {
                       aria-label={syncing.some((request) => request.accountId === item.id) ? '正在同步' : accountStatuses[item.status]} />
                   </button>
                 ))}
-                {!previewEnabled && !hasRealAccounts && <p className="sidebar-empty">暂无邮箱账号</p>}
+                {!hasRealAccounts && <p className="sidebar-empty">暂无邮箱账号</p>}
               </div>
             </nav>
           )}
@@ -713,7 +623,7 @@ function App() {
         <section className="mail-list" aria-labelledby="list-title">
           <header className="list-header">
             <div className="list-title-row">
-              <h1 id="list-title">{online ? '邮箱搜索结果' : searched ? (previewEnabled ? '搜索结果' : '本机搜索结果') : currentFolder}</h1>
+              <h1 id="list-title">{online ? '邮箱搜索结果' : searched ? '本机搜索结果' : currentFolder}</h1>
               {hasRealAccounts && !online && (
                 <button type="button" className="icon-button sync-button" aria-label={syncName}
                   title={syncBusy ? '正在同步' : syncName} disabled={syncBusy} aria-busy={syncBusy || undefined}
@@ -722,16 +632,16 @@ function App() {
                 </button>
               )}
             </div>
-            {(previewEnabled || hasRealAccounts) && (
+            {hasRealAccounts && (
               <>
                 <p className="list-scope" role="status">
                   <span>{(searched || online) && (!online || online.input.folderId) ? currentFolder + ' · ' : ''}{accountScope}</span>
                   {online?.state === 'loading' ? ' · 正在联系邮箱' : online?.state === 'failed' ? ' · 搜索失败' : <span> · {rows.length} 封邮件</span>}
                   {!online && syncBusy && <span> · 正在同步</span>}
                 </p>
-                {hasRealAccounts && (online
+                {online
                   ? <p className="local-scope">邮箱服务器 · {online.input.folderId ? currentFolder : '常用文件夹 · 跳过垃圾邮件和废纸篓'} · 每账号最多 {searchLimit} 封</p>
-                  : <p className="local-scope">本机已同步 · 每账号近 {inboxDays} 天，最多 {inboxLimit} 封</p>)}
+                  : <p className="local-scope">本机已同步 · 每账号近 {inboxDays} 天，最多 {inboxLimit} 封</p>}
                 {activeAccount && !online && <AccountStatus account={{ ...activeAccount,
                   lastSyncAt: currentFolderMeta?.lastSyncAt === undefined && realFolderId === inboxFolderId
                     ? activeAccount.lastSyncAt : currentFolderMeta?.lastSyncAt ?? null,
@@ -742,16 +652,14 @@ function App() {
                     <button type="button" aria-pressed={readFilter === 'unread'} onClick={() => chooseReadFilter('unread')}>
                       未读{!online && <span>{unreadCount}</span>}
                     </button>
-                    {hasRealAccounts && <button type="button" aria-pressed={readFilter === 'read'} onClick={() => chooseReadFilter('read')}>已读</button>}
+                    <button type="button" aria-pressed={readFilter === 'read'} onClick={() => chooseReadFilter('read')}>已读</button>
                   </div>
-                  {hasRealAccounts && (
-                    <button type="button" className="icon-button filter-button" aria-label="搜索筛选" title="搜索筛选"
-                      aria-expanded={filtersOpen} aria-controls="search-filters" onClick={() => setFiltersOpen(!filtersOpen)}>
-                      <FunnelSimpleIcon size={17} aria-hidden="true" />
-                    </button>
-                  )}
+                  <button type="button" className="icon-button filter-button" aria-label="搜索筛选" title="搜索筛选"
+                    aria-expanded={filtersOpen} aria-controls="search-filters" onClick={() => setFiltersOpen(!filtersOpen)}>
+                    <FunnelSimpleIcon size={17} aria-hidden="true" />
+                  </button>
                 </div>
-                {hasRealAccounts && filtersOpen && (
+                {filtersOpen && (
                   <div className="search-filters" id="search-filters">
                     <label>关键词范围<select value={searchField} onChange={(event) => {
                       setSearchField(event.currentTarget.value as SearchField);
@@ -769,101 +677,101 @@ function App() {
                     </div>
                   </div>
                 )}
-                {hasRealAccounts && (
-                  <div className="remote-search-toolbar">
-                    {activeAccount && realFolderId !== inboxFolderId && <label className="search-folder-toggle">
-                      <input type="checkbox" checked={restrictFolder} onChange={(event) => {
-                        setRestrictFolder(event.currentTarget.checked);
-                        showLocalResults();
-                      }} />仅搜索当前文件夹
-                    </label>}
-                    <div className="remote-search-buttons">
-                      <button type="button" className="quiet-button remote-search-button" aria-label="搜索邮箱"
-                        disabled={online?.state === 'loading'} aria-busy={online?.state === 'loading' || undefined} onClick={() => void searchMailbox()}>
-                        {online?.state === 'loading' ? <ArrowsClockwiseIcon className="search-spinner" size={16} aria-hidden="true" />
-                          : <GlobeSimpleIcon size={16} aria-hidden="true" />}
-                        {online?.state === 'loading' ? '正在搜索…' : '搜索邮箱'}
-                      </button>
-                      {online && <button type="button" className="text-button" onClick={showLocalResults}>返回本机结果</button>}
-                    </div>
+                <div className="remote-search-toolbar">
+                  {activeAccount && realFolderId !== inboxFolderId && <label className="search-folder-toggle">
+                    <input type="checkbox" checked={restrictFolder} onChange={(event) => {
+                      setRestrictFolder(event.currentTarget.checked);
+                      showLocalResults();
+                    }} />仅搜索当前文件夹
+                  </label>}
+                  <div className="remote-search-buttons">
+                    <button type="button" className="quiet-button remote-search-button" aria-label="搜索邮箱"
+                      disabled={online?.state === 'loading'} aria-busy={online?.state === 'loading' || undefined} onClick={() => void searchMailbox()}>
+                      {online?.state === 'loading' ? <ArrowsClockwiseIcon className="search-spinner" size={16} aria-hidden="true" />
+                        : <GlobeSimpleIcon size={16} aria-hidden="true" />}
+                      {online?.state === 'loading' ? '正在搜索…' : '搜索邮箱'}
+                    </button>
+                    {online && <button type="button" className="text-button" onClick={showLocalResults}>返回本机结果</button>}
                   </div>
-                )}
+                </div>
               </>
             )}
           </header>
-          {savingError && <p className="workspace-error" role="alert">未能保存示例数据设置，请重试。</p>}
-          {!previewEnabled && notice && <p className="workspace-notice" role="status">{notice}</p>}
+          {notice && <p className="workspace-notice" role="status">{notice}</p>}
           {!online && !!unavailable.length && <p className="workspace-error" role="status">
             当前未能检查 {unavailable.map((item) => item.name + '（' + item.email + '）').join('、')}。
             {unavailable.some(({ lastSyncAt }) => lastSyncAt) && '结果包含此前同步的缓存。'}
           </p>}
           {!online && !!notChecked.length && <p className="workspace-notice" role="status">尚未同步 {notChecked.map((item) => item.name + '（' + item.email + '）').join('、')}。</p>}
-          {!online && currentInbox?.error && !previewEnabled && <p className="workspace-error" role="alert">{currentInbox.error}
+          {!online && currentInbox?.error && <p className="workspace-error" role="alert">{currentInbox.error}
             <button type="button" className="quiet-button" onClick={() => setInboxRefresh((current) => current + 1)}>重试</button>
           </p>}
           <div className="list-scroll" ref={listRef}>
-            {onlineResults && <SearchCoveragePanel coverage={onlineResults.coverage} accounts={realAccounts} hasResults={rows.length > 0} />}
-            {rows.length > 0 ? (
-              <ul className="messages" aria-label="邮件">
-                {rows.map((row) => {
-                  const isSelected = selected?.key === row.key;
-                  const date = new Date(row.receivedAt);
-                  return (
-                    <li key={row.key}>
-                      <button type="button" className="message-row" aria-label={row.subject}
-                        aria-description={row.sender + '，' + row.source.name + (row.source.email ? '，' + row.source.email : '') + '，' + row.folder + '，' + (row.unread ? '未读' : '已读')}
-                        aria-current={isSelected ? 'true' : undefined} ref={isSelected ? selectedRowRef : undefined}
-                        onClick={() => openMessage(row)}>
-                        <span className="read-indicator" data-unread={row.unread} aria-hidden="true" />
-                        <span className="message-content">
-                          <span className="message-line">
-                            <span className="message-sender">{row.sender}</span>
-                            <time dateTime={row.receivedAt}>{dayKey.format(date) === (previewEnabled ? sampleDay : today) ? shortTime.format(date) : shortDate.format(date)}</time>
+            <div className="mail-list-content" key={listViewKey}>
+              {onlineResults && <SearchCoveragePanel coverage={onlineResults.coverage} accounts={realAccounts} hasResults={rows.length > 0} />}
+              {rows.length > 0 ? (
+                <ul className="messages" aria-label="邮件">
+                  {rows.map((row) => {
+                    const isSelected = selected?.key === row.key;
+                    const date = new Date(row.receivedAt);
+                    return (
+                      <li key={row.key}>
+                        <button type="button" className="message-row" aria-label={row.subject}
+                          aria-description={row.sender + '，' + row.source.name + '，' + row.source.email + '，' + row.folder + '，' + (row.unread ? '未读' : '已读')}
+                          aria-current={isSelected ? 'true' : undefined} ref={isSelected ? selectedRowRef : undefined}
+                          onClick={() => openMessage(row)}>
+                          <span className="read-indicator" data-unread={row.unread} aria-hidden="true" />
+                          <span className="message-content">
+                            <span className="message-line">
+                              <span className="message-sender">{row.sender}</span>
+                              <time dateTime={row.receivedAt}>{dayKey.format(date) === today ? shortTime.format(date) : shortDate.format(date)}</time>
+                            </span>
+                            <span className="message-subject">{row.subject}</span>
+                            {row.preview && <span className="message-snippet">{row.preview}</span>}
+                            <span className="message-source" title={row.source.email}>
+                              <ProviderMark provider={row.source.provider} inline />
+                              <span>{row.source.name}<small>{row.source.email}</small></span>
+                              <span className="message-folder" title={row.folder}>{row.folder}</span>
+                              {row.hasAttachments && <PaperclipIcon size={13} aria-hidden="true" />}
+                            </span>
                           </span>
-                          <span className="message-subject">{row.subject}</span>
-                          {row.preview && <span className="message-snippet">{row.preview}</span>}
-                          <span className="message-source" title={row.source.email}>
-                            <span>{row.source.name}{row.source.email && <small>{row.source.email}</small>}</span>
-                            {row.source.email && <span className="message-folder" title={row.folder}>{row.folder}</span>}
-                            {row.hasAttachments && <PaperclipIcon size={13} aria-hidden="true" />}
-                          </span>
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            ) : online?.state === 'loading' ? (
-              <div className="loading-rows" role="status" aria-label="正在搜索邮箱"><span /><span /><span /></div>
-            ) : online?.state === 'failed' ? (
-              <EmptyState title="无法搜索邮箱"
-                action={<button type="button" className="quiet-button" onClick={() => void searchMailbox()}>重新搜索</button>}>{online.error}</EmptyState>
-            ) : onlineResults ? (
-              <EmptyState title={onlineResults.coverage.some(({ checkedFolders }) => checkedFolders.length) ? '已检查的文件夹中没有匹配邮件' : '没有可显示的搜索结果'} />
-            ) : loadingError ? (
-              <EmptyState title="无法打开工作台" action={<button type="button" className="quiet-button" onClick={() => void loadWorkspace()}>重试</button>}>
-                读取本地工作台时出错。
-              </EmptyState>
-            ) : previewEnabled === null || (hasRealAccounts && (!currentInbox || currentInbox.loading)) ? (
-              <div className="loading-rows" role="status" aria-label="正在读取工作台"><span /><span /><span /></div>
-            ) : !previewEnabled && !hasRealAccounts ? (
-              <EmptyState title="连接你的第一个邮箱" action={emptyAccountAction}>
-                添加邮箱后，即可在同一处收取、阅读和回复邮件。
-              </EmptyState>
-            ) : !previewEnabled && (currentInbox?.error || unavailable.length > 0 || notChecked.length > 0 || syncBusy) ? (
-              <EmptyState title={syncBusy ? `正在同步${currentFolder}` : '暂无已同步的邮件'}>
-                {syncBusy ? '同步完成后会在这里显示邮件。' : '同步后可以查看当前范围内的邮件。'}
-              </EmptyState>
-            ) : searched ? (
-              <EmptyState title="未找到匹配的邮件" action={<button type="button" className="quiet-button" onClick={clearSearch}>清除搜索</button>}>
-                {previewEnabled ? '可以换个关键词，或切换账号和文件夹再试。' : '搜索范围为当前账号视图中已同步到本机的邮件。'}
-              </EmptyState>
-            ) : readFilter !== 'all' ? (
-              <EmptyState title={readFilter === 'unread' ? '没有未读邮件' : '没有已读邮件'}
-                action={<button type="button" className="quiet-button" onClick={() => chooseReadFilter('all')}>查看全部</button>} />
-            ) : (
-              <EmptyState title={previewEnabled ? '此文件夹没有邮件' : `${currentFolder}暂无已同步的邮件`} />
-            )}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : online?.state === 'loading' ? (
+                <div className="loading-rows" role="status" aria-label="正在搜索邮箱"><span /><span /><span /></div>
+              ) : online?.state === 'failed' ? (
+                <EmptyState title="无法搜索邮箱"
+                  action={<button type="button" className="quiet-button" onClick={() => void searchMailbox()}>重新搜索</button>}>{online.error}</EmptyState>
+              ) : onlineResults ? (
+                <EmptyState title={onlineResults.coverage.some(({ checkedFolders }) => checkedFolders.length) ? '已检查的文件夹中没有匹配邮件' : '没有可显示的搜索结果'} />
+              ) : loadingError ? (
+                <EmptyState title="无法打开工作台" action={<button type="button" className="quiet-button" onClick={() => void loadWorkspace()}>重试</button>}>
+                  读取本地工作台时出错。
+                </EmptyState>
+              ) : workspace === null || (hasRealAccounts && (!currentInbox || currentInbox.loading)) ? (
+                <div className="loading-rows" role="status" aria-label="正在读取工作台"><span /><span /><span /></div>
+              ) : !hasRealAccounts ? (
+                <EmptyState title="连接你的第一个邮箱" action={emptyAccountAction}>
+                  添加邮箱后，即可在同一处收取、阅读和回复邮件。
+                </EmptyState>
+              ) : currentInbox?.error || unavailable.length > 0 || notChecked.length > 0 || syncBusy ? (
+                <EmptyState title={syncBusy ? `正在同步${currentFolder}` : '暂无已同步的邮件'}>
+                  {syncBusy ? '同步完成后会在这里显示邮件。' : '同步后可以查看当前范围内的邮件。'}
+                </EmptyState>
+              ) : searched ? (
+                <EmptyState title="未找到匹配的邮件" action={<button type="button" className="quiet-button" onClick={clearSearch}>清除搜索</button>}>
+                  搜索范围为当前账号视图中已同步到本机的邮件。
+                </EmptyState>
+              ) : readFilter !== 'all' ? (
+                <EmptyState title={readFilter === 'unread' ? '没有未读邮件' : '没有已读邮件'}
+                  action={<button type="button" className="quiet-button" onClick={() => chooseReadFilter('all')}>查看全部</button>} />
+              ) : (
+                <EmptyState title={`${currentFolder}暂无已同步的邮件`} />
+              )}
+            </div>
           </div>
         </section>
 
@@ -874,11 +782,12 @@ function App() {
                 <button type="button" className="back-button quiet-button" onClick={returnToList}>
                   <ArrowLeftIcon size={16} aria-hidden="true" />返回列表
                 </button>
-                <div className="reading-location" aria-label={'所属文件夹 ' + selected.folder + '，来源邮箱 ' + selected.source.name + (selected.source.email ? ' ' + selected.source.email : '')}
+                <div className="reading-location" aria-label={'所属文件夹 ' + selected.folder + '，来源邮箱 ' + selected.source.name + ' ' + selected.source.email}
                   title={selected.source.email}>
                   <CurrentFolderIcon size={17} aria-hidden="true" />
                   <span>{selected.folder}</span><CaretRightIcon size={12} aria-hidden="true" />
-                  <strong>{selected.source.name}</strong><span className="location-provider">{selected.source.email ?? selected.source.provider}</span>
+                  <ProviderMark provider={selected.source.provider} inline />
+                  <strong>{selected.source.name}</strong><span className="location-provider">{selected.source.email}</span>
                 </div>
                 {liveDetail && (
                   <button className="quiet-button reply-button" type="button" onClick={() => setCompose({ reply: liveDetail })}>
@@ -895,10 +804,8 @@ function App() {
               || (detailSource?.canMoveFrom === true && detailSource.kind !== 'archive')}
             folderError={detailFolders?.error} retryFolders={() => loadFolders(liveSelection.accountId)}
             onResult={applyMessageAction} onConnectionIssue={recordConnectionIssue} />}
-          <div className="reading-scroll" key={selected?.key}>
-            {selected && 'account' in selected.message ? (
-              <MessageDetail message={selected.message} headingRef={detailRef} />
-            ) : liveDetail ? (
+          <div className="reading-scroll" key={selected?.key} data-message-ready={Boolean(liveDetail)}>
+            {liveDetail ? (
               <RealMessage detail={liveDetail} headingRef={detailRef} theme={theme} onConnectionIssue={recordConnectionIssue} />
             ) : detailState?.error ? (
               <EmptyState title="无法打开邮件" action={<button type="button" className="quiet-button" onClick={() => setDetailRefresh((current) => current + 1)}>重试</button>}>
@@ -923,55 +830,6 @@ function App() {
           setNotice('邮件已发送。');
         }} />}
     </div>
-  );
-}
-
-
-function MessageDetail({ message, headingRef }: { message: Message; headingRef: React.RefObject<HTMLHeadingElement | null> }) {
-  const source = accounts[message.account];
-  const recipient = message.recipient ?? source;
-  const date = new Date(message.sentAt);
-
-  return (
-    <article className="message-detail" aria-labelledby="message-title">
-      <h2 id="message-title" ref={headingRef} tabIndex={-1}>{message.subject}</h2>
-      <div className="message-meta">
-        <div className="sender-avatar" aria-hidden="true">{message.sender.name.slice(0, 1)}</div>
-        <div className="participants">
-          <div className="sender-line">
-            <strong>{message.sender.name}</strong>
-            <span>{message.sender.address}</span>
-          </div>
-          <div className="recipient-line">
-            <span>收件人</span>
-            <span>{recipient.name} <span className="recipient-address">&lt;{recipient.address}&gt;</span></span>
-          </div>
-        </div>
-        <time dateTime={message.sentAt}>{fullDate.format(date)}<span>{shortTime.format(date)}</span></time>
-      </div>
-      <div className="message-body">
-        {message.body.map((paragraph) => <p key={paragraph}>{paragraph}</p>)}
-        {message.items && (
-          <ul>
-            {message.items.map((item) => <li key={item}>{item}</li>)}
-          </ul>
-        )}
-        {message.signoff && <p className="signoff">{message.signoff}</p>}
-      </div>
-      {message.attachment && (
-        <section className="attachment" aria-labelledby="attachment-title">
-          <h3 id="attachment-title"><PaperclipIcon size={16} aria-hidden="true" />附件 <span>1</span></h3>
-          <details>
-            <summary>
-              <FileTextIcon size={23} aria-hidden="true" />
-              <span><strong>{message.attachment.name}</strong><small>纯文本</small></span>
-              <CaretDownIcon className="attachment-caret" size={16} aria-hidden="true" />
-            </summary>
-            <p>{message.attachment.text}</p>
-          </details>
-        </section>
-      )}
-    </article>
   );
 }
 

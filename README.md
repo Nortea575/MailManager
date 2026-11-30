@@ -4,9 +4,9 @@ MailManager 是一款 Windows 多邮箱客户端。它把多个邮箱账号汇�
 
 **[下载最新版 · Windows x64](https://github.com/Nortea575/MailManager/releases/latest)**
 
-在发布页的 **Assets** 中下载 `MailManager-*-Windows-x64-Setup.exe`，运行 NSIS 安装程序。
+在发布页的 **Assets** 中下载 `MailManager-*-Windows-x64-Setup.exe` 并运行。自 0.2.0 起，可以在安装向导的 **附加任务** 中勾选 **创建桌面快捷方式**。
 
-![MailManager 统一收件箱的应用截图](docs/images/mailmanager-inbox.png)
+![MailManager 添加账号窗口](docs/images/mailmanager-inbox.png)
 
 ## 主要功能
 
@@ -19,7 +19,7 @@ MailManager 是一款 Windows 多邮箱客户端。它把多个邮箱账号汇�
 
 ## 添加邮箱
 
-启动 MailManager 后，选择 **添加账号**，再选择邮箱服务商。也可以打开 **示例数据**，先用示例邮件体验界面。
+启动 MailManager 后，选择 **添加账号**，再选择邮箱服务商。
 
 | 邮箱 | 连接前需要准备 |
 | --- | --- |
@@ -61,3 +61,5 @@ npm run dev
 ## 第三方许可
 
 随应用分发的字体和界面资源许可见 [public/licenses](public/licenses/)。
+
+邮箱标识用于辨识对应的服务。 [QQ 邮箱](https://mail.qq.com/) · [网易 163 邮箱](https://mail.163.com/) · [西安交通大学校徽](https://www.xjtu.edu.cn/info/1024/5221.htm) · [Outlook](https://outlook.live.com/mail/) · [Gmail](https://workspace.google.com/products/gmail/)

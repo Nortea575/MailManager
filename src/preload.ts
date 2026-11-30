@@ -3,7 +3,6 @@ const { contextBridge, ipcRenderer } = require('electron') as typeof import('ele
 
 const mailManager: MailBridge = {
   getWorkspace: () => ipcRenderer.invoke('workspace:get'),
-  setPreviewEnabled: (enabled) => ipcRenderer.invoke('workspace:set-preview', enabled),
   setTheme: (theme) => ipcRenderer.invoke('workspace:set-theme', theme),
   checkForUpdates: () => ipcRenderer.invoke('workspace:check-updates'),
   openUpdateChannel: () => ipcRenderer.invoke('workspace:open-update-channel'),
