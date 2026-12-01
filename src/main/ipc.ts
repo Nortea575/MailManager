@@ -2,8 +2,10 @@ import { ipcMain } from 'electron';
 import type { IpcMainInvokeEvent } from 'electron';
 import type { MailResult, MailTheme } from '../shared/mail';
 import { MailError } from './adapter';
+import { DotClient } from './dot';
+import { DotRemote } from './dot-remote';
 import type { MailClient } from './mail-client';
-import { checkForUpdates, openUpdateChannel } from './updates';
+import type { AppUpdates } from './updates';
 import type { Workspace } from './workspace';
 import { accountName, addAccountInput, field, folderField, oauthClientInput, searchMailInput, sendMailInput } from './validation';
 
@@ -12,6 +14,7 @@ export function registerIpc(
   client: MailClient,
   requireWorkspaceFrame: (event: IpcMainInvokeEvent) => void,
   applyTheme: (theme: MailTheme) => void,
+  updates: AppUpdates,
 ): void {
   ipcMain.handle('workspace:get', (event) => {
     requireWorkspaceFrame(event);
@@ -40,7 +43,21 @@ export function registerIpc(
     password === undefined ? undefined : field(password, '客户端授权码或密码', 4096, true),
     smtpPassword === undefined ? undefined : field(smtpPassword, 'SMTP 密码', 4096, true),
   ));
-  on('mail:remove-account', (id) => client.removeAccount(account(id)));
+  const dot = new DotClient(workspace);
+  const remote = new DotRemote(workspace);
+  on('dot:get-settings', () => dot.getSettings());
+  on('dot:connect', (origin, token) => dot.connect(origin, token));
+  on('dot:share', (id) => dot.share(id));
+  on('dot:revoke', (id) => dot.revoke(id));
+  on('dot:remote-settings', () => remote.getSettings());
+  on('dot:choose-identity', () => remote.chooseIdentity());
+  on('dot:remote-verify', (target) => remote.verify(target));
+  on('dot:remote-operate', (action) => remote.run(action));
+  on('mail:remove-account', async (value) => {
+    const id = account(value);
+    await dot.revokeBeforeRemoving(id);
+    return client.removeAccount(id);
+  });
   on('mail:oauth-client', (input) => client.setOAuthClient(oauthClientInput(input)));
   on('workspace:set-theme', (theme) => {
     if (theme !== 'light' && theme !== 'dark') throw new MailError('invalid', '请选择白昼或黑夜。');
@@ -48,8 +65,13 @@ export function registerIpc(
     applyTheme(theme);
     return null;
   });
-  on('workspace:check-updates', checkForUpdates);
-  on('workspace:open-update-channel', openUpdateChannel);
+  ipcMain.handle('workspace:get-update-state', (event) => {
+    requireWorkspaceFrame(event);
+    return updates.getState();
+  });
+  on('workspace:check-updates', () => updates.check());
+  on('workspace:download-update', () => updates.download());
+  on('workspace:install-update', () => updates.install());
   on('mail:folders', (id) => client.getFolders(account(id)));
   on('mail:list', (id, folderId) => client.getMessages(id === null ? null : account(id), optionalFolder(folderId)));
   on('mail:sync', (id, folderId) => client.syncAccount(account(id), optionalFolder(folderId)));

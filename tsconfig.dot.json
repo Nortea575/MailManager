@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.desktop.json",
+  "compilerOptions": {
+    "outDir": "out/dot-runtime"
+  },
+  "include": ["src/dot/**/*.ts"]
+}

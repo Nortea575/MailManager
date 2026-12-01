@@ -6,6 +6,7 @@ import type { MailTheme } from '../shared/mail';
 import { Workspace } from './workspace';
 import { MailClient } from './mail-client';
 import { registerIpc } from './ipc';
+import { AppUpdates } from './updates';
 
 const desktopUrl = app.isPackaged
   ? pathToFileURL(join(__dirname, '../../renderer/index.html')).href
@@ -75,7 +76,8 @@ if (app.requestSingleInstanceLock()) {
     app.once('will-quit', () => workspace.close());
     const theme = workspace.getTheme();
     applyTheme(theme);
-    registerIpc(workspace, new MailClient(workspace, () => window!), requireWorkspaceFrame, applyTheme);
+    const updates = new AppUpdates((state) => window?.webContents.send('workspace:update-state', state));
+    registerIpc(workspace, new MailClient(workspace, () => window!), requireWorkspaceFrame, applyTheme, updates);
     createWindow(theme);
   });
 

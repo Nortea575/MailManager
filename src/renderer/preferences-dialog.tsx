@@ -1,24 +1,45 @@
-import { ArrowSquareOutIcon, ArrowsClockwiseIcon, MoonIcon, SunIcon } from '@phosphor-icons/react';
-import { useState } from 'react';
-import type { AppUpdateInfo, MailTheme } from '../shared/mail';
+import { ArrowsClockwiseIcon, DownloadSimpleIcon, MoonIcon, SunIcon } from '@phosphor-icons/react';
+import { useEffect, useState } from 'react';
+import type { AppUpdateInfo, MailAccount, MailResult, MailTheme } from '../shared/mail';
+import { DotRemoteSettings } from './dot-remote';
+import { DotSettings } from './dot-settings';
 import { MailDialog, mailError, mailRequest } from './mail-ui';
 
-type UpdateCheck = { state: 'idle' | 'checking' } | { state: 'error'; message: string } | { state: 'done'; info: AppUpdateInfo };
-
-export function PreferencesDialog({ theme, appVersion, onChange, onClose }: {
+export function PreferencesDialog({ theme, appVersion, accounts, onChange, onClose }: {
   theme: MailTheme;
   appVersion?: string;
+  accounts: MailAccount[];
   onChange: (theme: MailTheme) => void;
   onClose: () => void;
 }) {
+  const [page, setPage] = useState<'settings' | 'dot' | 'remote'>('settings');
   const [pending, setPending] = useState<MailTheme | null>(null);
   const [error, setError] = useState('');
-  const [update, setUpdate] = useState<UpdateCheck>({ state: 'idle' });
-  const [opening, setOpening] = useState(false);
-  const [channelError, setChannelError] = useState('');
-  const updateInfo = update.state === 'done' ? update.info : undefined;
-  const currentVersion = appVersion ?? updateInfo?.currentVersion;
-  const checking = update.state === 'checking';
+  const [update, setUpdate] = useState<AppUpdateInfo>();
+  const [updatePending, setUpdatePending] = useState(false);
+  const [updateError, setUpdateError] = useState('');
+  const currentVersion = appVersion ?? update?.currentVersion;
+  const status = update?.status ?? 'idle';
+  const checkDisabled = updatePending || status === 'checking' || status === 'downloading' ||
+    status === 'downloaded' || status === 'installing';
+
+  useEffect(() => {
+    let active = true;
+    let receivedEvent = false;
+    const unsubscribe = window.mailManager.onUpdateState((state) => {
+      receivedEvent = true;
+      setUpdate(state);
+    });
+    void window.mailManager.getUpdateState().then((state) => {
+      if (active && !receivedEvent) setUpdate(state);
+    }).catch(() => {
+      if (active && !receivedEvent) setUpdateError('无法读取更新状态，请重试。');
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
 
   async function choose(next: MailTheme) {
     if (next === theme) return;
@@ -34,33 +55,24 @@ export function PreferencesDialog({ theme, appVersion, onChange, onClose }: {
     }
   }
 
-  async function checkForUpdates() {
-    if (checking) return;
-    setUpdate({ state: 'checking' });
+  async function runUpdate(request: () => Promise<MailResult<null>>, fallback: string) {
+    if (updatePending) return;
+    setUpdatePending(true);
+    setUpdateError('');
     try {
-      const info = await mailRequest(window.mailManager.checkForUpdates());
-      setUpdate({ state: 'done', info });
+      await mailRequest(request());
     } catch (cause) {
-      setUpdate({ state: 'error', message: mailError(cause, '无法检查更新，请重试。') });
+      setUpdateError(mailError(cause, fallback));
+    } finally {
+      setUpdatePending(false);
     }
   }
 
-  async function openReleasePage() {
-    if (opening) return;
-    setOpening(true);
-    setChannelError('');
-    try {
-      await mailRequest(window.mailManager.openUpdateChannel());
-    } catch (cause) {
-      setChannelError(mailError(cause, '无法打开发布页，请重试。'));
-    } finally {
-      setOpening(false);
-    }
-  }
+  const title = page === 'settings' ? '设置' : page === 'dot' ? 'Dot' : '远程安装与管理';
 
   return (
-    <MailDialog title="设置" busy={pending !== null} onClose={onClose}>
-      <div className="dialog-body">
+    <MailDialog title={title} busy={pending !== null} onClose={onClose}>
+      {page === 'settings' && <div className="dialog-body">
         <h3 className="preferences-label">外观</h3>
         <div className="theme-options" role="group" aria-label="主题">
           <button type="button" className="theme-option" aria-pressed={theme === 'light'}
@@ -78,26 +90,54 @@ export function PreferencesDialog({ theme, appVersion, onChange, onClose }: {
           <h3 className="preferences-label" id="preferences-updates-title">软件更新</h3>
           <p className="preferences-version">当前版本 <strong>{currentVersion ?? '—'}</strong></p>
           <div className="preferences-update-actions">
-            <button type="button" className="quiet-button preferences-check-button" aria-disabled={checking || undefined}
-              onClick={() => void checkForUpdates()}>
+            <button type="button" className="quiet-button preferences-check-button" aria-disabled={checkDisabled || undefined}
+              onClick={() => {
+                if (!checkDisabled) void runUpdate(window.mailManager.checkForUpdates, '无法检查更新，请重试。');
+              }}>
               <ArrowsClockwiseIcon size={16} aria-hidden="true" />检查更新
             </button>
-            <button type="button" className="quiet-button" aria-disabled={opening || undefined}
-              onClick={() => void openReleasePage()}>
-              <ArrowSquareOutIcon size={16} aria-hidden="true" />打开发布页
-            </button>
+            {(status === 'available' || status === 'downloading') && (
+              <button type="button" className="quiet-button" aria-disabled={updatePending || status === 'downloading' || undefined}
+                onClick={() => {
+                  if (status === 'available') void runUpdate(window.mailManager.downloadUpdate, '无法下载更新，请重试。');
+                }}>
+                <DownloadSimpleIcon size={16} aria-hidden="true" />
+                {status === 'downloading' ? '正在下载…' : (updateError || update?.error) ? '重新下载' : '下载更新'}
+              </button>
+            )}
+            {(status === 'downloaded' || status === 'installing') && (
+              <button type="button" className="quiet-button preferences-check-button" aria-disabled={updatePending || status === 'installing' || undefined}
+                onClick={() => {
+                  if (status === 'downloaded') void runUpdate(window.mailManager.installUpdate, '无法启动更新安装，请重试。');
+                }}>
+                <ArrowsClockwiseIcon size={16} aria-hidden="true" />安装并重启
+              </button>
+            )}
           </div>
           <p className="form-hint preferences-update-feedback" role="status">
-            {checking && '正在检查更新…'}
-            {updateInfo?.status === 'available' && (updateInfo.latestVersion
-              ? `发现新版本 ${updateInfo.latestVersion}。可在发布页下载。` : '有新版本可用。可在发布页下载。')}
-            {updateInfo?.status === 'current' && '已是最新版本。'}
-            {updateInfo?.status === 'unpublished' && '暂无稳定版本发布。'}
+            {status === 'checking' && '正在检查更新…'}
+            {update?.status === 'available' && `发现新版本 ${update.latestVersion}。`}
+            {status === 'current' && '已是最新版本。'}
+            {status === 'unpublished' && '暂无稳定版本发布。'}
+            {update?.status === 'downloading' && `正在下载版本 ${update.latestVersion}…`}
+            {update?.status === 'downloaded' && `版本 ${update.latestVersion} 已下载。确认安装后，MailManager 会关闭并重新打开。`}
+            {status === 'installing' && '正在启动安装…'}
           </p>
-          {update.state === 'error' && <p className="form-error preferences-update-feedback" role="alert">{update.message}</p>}
-          {channelError && <p className="form-error preferences-update-feedback" role="alert">{channelError}</p>}
+          {update?.status === 'downloading' && (
+            <div className="preferences-update-progress">
+              <progress aria-label="更新下载进度" value={update.percent ?? undefined} max={100} />
+              {update.percent !== null && <span aria-hidden="true">{update.percent}%</span>}
+            </div>
+          )}
+          {(updateError || update?.error) && <p className="form-error preferences-update-feedback" role="alert">{updateError || update?.error}</p>}
         </section>
-      </div>
+        <section className="preferences-updates dot-row" aria-labelledby="preferences-dot-title">
+          <h3 className="preferences-label" id="preferences-dot-title">Dot</h3>
+          <button type="button" className="quiet-button" onClick={() => setPage('dot')}>配置 Dot</button>
+        </section>
+      </div>}
+      {page === 'dot' && <DotSettings accounts={accounts} onBack={() => setPage('settings')} onRemote={() => setPage('remote')} />}
+      {page === 'remote' && <DotRemoteSettings onBack={() => setPage('dot')} />}
     </MailDialog>
   );
 }

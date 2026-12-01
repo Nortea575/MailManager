@@ -819,7 +819,7 @@ function App() {
           </div>
         </section>
       </main>
-      {preferencesOpen && <PreferencesDialog theme={theme} appVersion={workspace?.appVersion}
+      {preferencesOpen && <PreferencesDialog theme={theme} appVersion={workspace?.appVersion} accounts={workspace?.accounts ?? []}
         onChange={changeTheme} onClose={closePreferences} />}
       {accountDialog && workspace && <AccountDialog workspace={workspace} initialPage={accountDialog} onClose={() => setAccountDialog(null)}
         onUpdate={updateAccount} onConnect={connectAccount} onRemove={removeAccount} onConfigure={configureOAuth} />}

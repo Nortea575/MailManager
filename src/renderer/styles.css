@@ -626,6 +626,9 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 .preferences-check-button { color: var(--accent); }
 .preferences-update-actions button[aria-disabled='true'] { opacity: .65; }
 .preferences-update-feedback:not(:empty) { margin-top: 8px; }
+.preferences-update-progress { display: flex; align-items: center; gap: 10px; margin-top: 8px; color: var(--muted); font-size: 12px; }
+.preferences-update-progress progress { flex: 1; min-width: 0; height: 12px; accent-color: var(--accent); }
+.preferences-update-progress span { flex: none; font-variant-numeric: tabular-nums; }
 
 @media (max-width: 1099px) {
   .reading-actions { padding-inline: 18px; }
@@ -688,3 +691,13 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); 
 @keyframes mail-dialog-in { from { opacity: .8; translate: 0 5px; } }
 @keyframes mail-menu-in { from { opacity: .75; translate: -9px 0; } }
 @keyframes mail-dim-in { from { opacity: 0; } }
+
+.dot-form, .dot-section { display: grid; gap: 12px; min-width: 0; }
+.dot-form > button { justify-self: start; }
+.dot-row, .dot-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.dot-row { justify-content: space-between; }
+.dot-detail { min-width: 0; overflow-wrap: anywhere; }
+.dot-host-fields { display: grid; grid-template-columns: minmax(0, 1fr) 94px; gap: 9px; }
+.dot-grant { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.dot-grant .dialog-account { min-width: 0; }
+.dot-grant button { flex: none; }

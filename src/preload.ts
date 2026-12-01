@@ -1,11 +1,27 @@
 type MailBridge = import('./shared/mail').MailBridge;
+type AppUpdateInfo = import('./shared/mail').AppUpdateInfo;
 const { contextBridge, ipcRenderer } = require('electron') as typeof import('electron');
 
 const mailManager: MailBridge = {
   getWorkspace: () => ipcRenderer.invoke('workspace:get'),
+  getDotSettings: () => ipcRenderer.invoke('dot:get-settings'),
+  connectDot: (origin, token) => ipcRenderer.invoke('dot:connect', origin, token),
+  shareDotAccount: (id) => ipcRenderer.invoke('dot:share', id),
+  revokeDotAccount: (id) => ipcRenderer.invoke('dot:revoke', id),
+  getDotRemote: () => ipcRenderer.invoke('dot:remote-settings'),
+  chooseDotIdentity: () => ipcRenderer.invoke('dot:choose-identity'),
+  verifyDotRemote: (target) => ipcRenderer.invoke('dot:remote-verify', target),
+  manageDotRemote: (action) => ipcRenderer.invoke('dot:remote-operate', action),
   setTheme: (theme) => ipcRenderer.invoke('workspace:set-theme', theme),
+  getUpdateState: () => ipcRenderer.invoke('workspace:get-update-state'),
+  onUpdateState: (listener) => {
+    const receive = (_event: import('electron').IpcRendererEvent, state: AppUpdateInfo) => listener(state);
+    ipcRenderer.on('workspace:update-state', receive);
+    return () => { ipcRenderer.removeListener('workspace:update-state', receive); };
+  },
   checkForUpdates: () => ipcRenderer.invoke('workspace:check-updates'),
-  openUpdateChannel: () => ipcRenderer.invoke('workspace:open-update-channel'),
+  downloadUpdate: () => ipcRenderer.invoke('workspace:download-update'),
+  installUpdate: () => ipcRenderer.invoke('workspace:install-update'),
   addAccount: (input) => ipcRenderer.invoke('mail:add-account', input),
   renameAccount: (id, name) => ipcRenderer.invoke('mail:rename-account', id, name),
   reauthorizeAccount: (id, password, smtpPassword) => ipcRenderer.invoke('mail:reauthorize-account', id, password, smtpPassword),

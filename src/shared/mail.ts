@@ -1,3 +1,5 @@
+import type { DotRemoteAction, DotRemoteState, DotRemoteTarget, DotSettingsState } from './dot';
+
 export type ProviderId = 'qq' | 'netease' | 'xjtu' | 'outlook' | 'gmail' | 'custom';
 export type OAuthProviderId = 'outlook' | 'gmail';
 export type MailErrorCode = 'auth' | 'network' | 'config' | 'invalid' | 'missing' | 'send' | 'storage';
@@ -151,11 +153,14 @@ export interface SendMailInput {
   replyToFolderId?: string;
 }
 
-export interface AppUpdateInfo {
-  status: 'current' | 'available' | 'unpublished';
+export type AppUpdateInfo = {
   currentVersion: string;
-  latestVersion?: string;
-}
+  error?: string;
+} & (
+  | { status: 'idle' | 'checking' | 'current' | 'unpublished' }
+  | { status: 'available' | 'downloaded' | 'installing'; latestVersion: string }
+  | { status: 'downloading'; latestVersion: string; percent: number | null }
+);
 
 export interface WorkspaceState {
   appVersion: string;
@@ -166,10 +171,21 @@ export interface WorkspaceState {
 }
 
 export interface MailBridge {
+  getDotSettings(): Promise<MailResult<DotSettingsState>>;
+  connectDot(origin: string, token: string): Promise<MailResult<DotSettingsState>>;
+  shareDotAccount(id: string): Promise<MailResult<'shared' | 'authorizing'>>;
+  revokeDotAccount(id: string): Promise<MailResult<null>>;
+  getDotRemote(): Promise<MailResult<DotRemoteState>>;
+  chooseDotIdentity(): Promise<MailResult<string | null>>;
+  verifyDotRemote(target: DotRemoteTarget): Promise<MailResult<DotRemoteState>>;
+  manageDotRemote(action: DotRemoteAction): Promise<MailResult<DotRemoteState>>;
   getWorkspace(): Promise<WorkspaceState>;
   setTheme(theme: MailTheme): Promise<MailResult<null>>;
-  checkForUpdates(): Promise<MailResult<AppUpdateInfo>>;
-  openUpdateChannel(): Promise<MailResult<null>>;
+  getUpdateState(): Promise<AppUpdateInfo>;
+  onUpdateState(listener: (state: AppUpdateInfo) => void): () => void;
+  checkForUpdates(): Promise<MailResult<null>>;
+  downloadUpdate(): Promise<MailResult<null>>;
+  installUpdate(): Promise<MailResult<null>>;
   addAccount(input: AddAccountInput): Promise<MailResult<MailAccount>>;
   renameAccount(accountId: string, name: string): Promise<MailResult<MailAccount>>;
   reauthorizeAccount(accountId: string, password?: string, smtpPassword?: string): Promise<MailResult<MailAccount>>;
