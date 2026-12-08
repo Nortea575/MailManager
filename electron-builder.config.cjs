@@ -19,7 +19,7 @@ module.exports = {
     "include": "installer/desktop-shortcut.nsh",
     "oneClick": false,
     "perMachine": false,
-    "allowElevation": false,
+    "allowElevation": true,
     "allowToChangeInstallationDirectory": true,
     "runAfterFinish": false,
     "createDesktopShortcut": false,

@@ -6,6 +6,8 @@ MailManager 是一款 Windows 多邮箱客户端。它把多个邮箱账号汇�
 
 在发布页的 **Assets** 中下载 `MailManager-*-Windows-x64-Setup.exe` 并运行。自 0.2.0 起，可以在安装向导的 **附加任务** 中勾选 **创建桌面快捷方式**。
 
+如果安装目录需要管理员权限，在安装向导中选择 **为所有用户安装**，再确认 Windows 的授权提示。
+
 ![MailManager 添加账号窗口](docs/images/mailmanager-inbox.png)
 
 ## 主要功能

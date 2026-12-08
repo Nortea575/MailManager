@@ -1,7 +1,7 @@
 {
   "name": "mailmanager",
   "productName": "MailManager",
-  "version": "0.4.0",
+  "version": "4.0.1",
   "description": "MailManager desktop mail workspace",
   "private": true,
   "repository": {
@@ -19,7 +19,7 @@
     "build:dot": "tsc -p tsconfig.dot.json && node scripts/package-dot.cjs",
     "start:dot": "node out/dot-runtime/dot/server.js",
     "verify:dot": "npm run build:dot && node scripts/verify-dot.cjs out/dot-runtime/dot/server.js",
-    "make": "npm run build && npm run build:dot && electron-forge package --platform=win32 --arch=x64 && electron-builder --config electron-builder.config.cjs --win --x64 --prepackaged out/MailManager-win32-x64 --publish never",
+    "make": "npm run build && npm run build:dot && electron-forge package --platform=win32 --arch=x64 && node scripts/package-windows.cjs",
     "verify:packaged": "node scripts/verify-packaged.cjs"
   },
   "devDependencies": {
