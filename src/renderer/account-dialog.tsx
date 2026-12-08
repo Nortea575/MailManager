@@ -8,7 +8,7 @@ type Page =
   | { kind: 'providers' | 'accounts' }
   | { kind: 'add'; provider: ProviderId }
   | { kind: 'oauth'; provider: OAuthProviderId }
-  | { kind: 'account' | 'reauthorize' | 'remove'; accountId: string };
+  | { kind: 'account' | 'group' | 'reauthorize' | 'remove'; accountId: string };
 
 const oauthHelp = {
   gmail: '在 Google Cloud 启用 Gmail API，然后在 Google Auth Platform 创建「桌面应用」类型的 OAuth 客户端。如果应用面向外部用户且处于测试状态，请将该邮箱添加为测试用户。桌面回调使用临时本地端口。',
@@ -56,6 +56,7 @@ export function AccountDialog({ workspace, initialPage, onClose, onUpdate, onCon
     add: '连接邮箱',
     oauth: '配置 OAuth 客户端',
     account: '账号设置',
+    group: '编辑分组',
     reauthorize: '重新授权',
     remove: '移除账号',
   }[page.kind];
@@ -68,7 +69,7 @@ export function AccountDialog({ workspace, initialPage, onClose, onUpdate, onCon
   function back() {
     if (page.kind === 'oauth') show({ kind: 'add', provider: page.provider });
     else if (page.kind === 'add') show({ kind: 'providers' });
-    else if (page.kind === 'reauthorize' || page.kind === 'remove') show({ kind: 'account', accountId: page.accountId });
+    else if (page.kind === 'group' || page.kind === 'reauthorize' || page.kind === 'remove') show({ kind: 'account', accountId: page.accountId });
     else show({ kind: 'accounts' });
   }
 
@@ -115,6 +116,9 @@ export function AccountDialog({ workspace, initialPage, onClose, onUpdate, onCon
         const updated = await mailRequest(window.mailManager.renameAccount(page.accountId, field('name')));
         onUpdate(updated);
         show({ kind: 'accounts' });
+      } else if (page.kind === 'group') {
+        onUpdate(await mailRequest(window.mailManager.setAccountGroup(page.accountId, field('groupName'))));
+        show({ kind: 'account', accountId: page.accountId });
       } else if (page.kind === 'remove') {
         await mailRequest(window.mailManager.removeAccount(page.accountId));
         onRemove(page.accountId);
@@ -231,12 +235,21 @@ export function AccountDialog({ workspace, initialPage, onClose, onUpdate, onCon
                 <>
                   <AccountStatus account={account} />
                   <label>账号名称 <input name="name" defaultValue={account.name} maxLength={80} required /></label>
+                  <div className="account-group-setting">
+                    <span>自定义分组 <strong>{account.groupName ?? '未分组'}</strong></span>
+                    <button type="button" className="quiet-button" onClick={() => show({ kind: 'group', accountId: account.id })}>编辑分组</button>
+                  </div>
                   <div className="account-actions">
                     <button type="button" className="quiet-button" onClick={() => show({ kind: 'reauthorize', accountId: account.id })}>重新授权</button>
                     <button type="button" className="quiet-button danger-button" onClick={() => show({ kind: 'remove', accountId: account.id })}>移除账号</button>
                   </div>
                 </>
               )}
+              {page.kind === 'group' && account && <>
+                <label>分组名称 <input name="groupName" defaultValue={account.groupName ?? ''} maxLength={80}
+                  autoComplete="off" aria-describedby="group-name-hint" autoFocus /></label>
+                <p className="form-hint" id="group-name-hint">同名账号归入同一组。留空保存可清除分组。</p>
+              </>}
               {page.kind === 'reauthorize' && provider && (
                 <>
                   <p className="form-hint">{providers[provider].help}</p>
@@ -257,7 +270,7 @@ export function AccountDialog({ workspace, initialPage, onClose, onUpdate, onCon
             {!(page.kind === 'add' && oauthProvider && !workspace.oauthConfigured[oauthProvider]) && (
               <button type="submit" className={page.kind === 'remove' ? 'quiet-button danger-button' : 'primary-button'} disabled={busy}>
                 {!busy && oauthProvider && (page.kind === 'add' || page.kind === 'reauthorize') && <ArrowSquareOutIcon size={16} aria-hidden="true" />}
-                {busy ? '正在处理…' : page.kind === 'remove' ? '确认移除' : page.kind === 'account' ? '保存名称' : page.kind === 'oauth' ? '保存配置' :
+                {busy ? '正在处理…' : page.kind === 'remove' ? '确认移除' : page.kind === 'account' ? '保存名称' : page.kind === 'group' ? '保存分组' : page.kind === 'oauth' ? '保存配置' :
                   oauthProvider ? '打开浏览器授权' : page.kind === 'reauthorize' ? '重新连接' : '连接邮箱'}
               </button>
             )}

@@ -23,17 +23,20 @@ import {
   XIcon,
 } from '@phosphor-icons/react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { inboxFolder, inboxFolderId, searchLimit } from '../shared/mail';
+import { defaultPaneWidths, inboxFolder, inboxFolderId, minimumPaneWidths, searchLimit } from '../shared/mail';
 import type {
-  MailAccount, MailBridge, MailDetail, MailFolder, MailSearchInput, MailSearchResult, MailSummary, MailTheme, OAuthProviderId, WorkspaceState,
+  AccountGrouping, MailAccount, MailBridge, MailDetail, MailFolder, MailSearchInput, MailSearchResult, MailSummary, MailTheme,
+  MarkInboxReadResult, OAuthProviderId, PaneWidths, WorkspaceState,
 } from '../shared/mail';
 import { AccountDialog } from './account-dialog';
+import { AccountNavigation } from './account-navigation';
 import { ComposeDialog } from './compose-dialog';
-import { AccountStatus, accountStatuses, mailConnectionIssue, mailError, mailRequest, ProviderMark } from './mail-ui';
+import { AccountStatus, mailConnectionIssue, mailError, mailRequest, ProviderMark } from './mail-ui';
 import { MessageActions } from './message-actions';
 import type { MessageAction } from './message-actions';
+import { PaneSeparator } from './pane-separator';
 import { PreferencesDialog } from './preferences-dialog';
 import { RealMessage } from './real-message';
 import { SearchCoveragePanel } from './search-coverage';
@@ -56,7 +59,7 @@ const folderIcons = {
   custom: FolderSimpleIcon,
 };
 
-const detailBreakpoint = '(max-width: 1099px)';
+const compactMaxWidth = 1099;
 const messagePageSize = 200;
 const shortTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
@@ -98,7 +101,7 @@ type Row = {
   message: MailSummary;
 };
 
-function messageKey(message: MailSummary) {
+function messageKey(message: Pick<MailSummary, 'accountId' | 'folderId' | 'id'>) {
   return JSON.stringify([message.accountId, message.folderId, message.id]);
 }
 
@@ -122,6 +125,19 @@ function App() {
   const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
   const [loadingError, setLoadingError] = useState(false);
   const [account, setAccount] = useState<string | null>(null);
+  const [unreadView, setUnreadView] = useState(false);
+  const [inboxUnread, setInboxUnread] = useState<Record<string, number | null>>({});
+  const [unreadError, setUnreadError] = useState('');
+  const [groupingBusy, setGroupingBusy] = useState(false);
+  const [groupingError, setGroupingError] = useState('');
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchSelection, setBatchSelection] = useState(new Set<string>());
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [batchResult, setBatchResult] = useState<MarkInboxReadResult | null>(null);
+  const batchScope = useRef(0);
+  const batchPending = useRef(false);
+  const pendingMessageActions = useRef(0);
+  const [messageActionsBusy, setMessageActionsBusy] = useState(false);
   const [realFolderId, setRealFolderId] = useState(inboxFolderId);
   const [accountFolders, setAccountFolders] = useState<Record<string, AccountFolders>>({});
   const [restrictFolder, setRestrictFolder] = useState(false);
@@ -138,7 +154,11 @@ function App() {
   const [visibleCount, setVisibleCount] = useState(messagePageSize);
   const [mobileDetail, setMobileDetail] = useState(false);
   const [returningToList, setReturningToList] = useState(false);
-  const [compactLayout, setCompactLayout] = useState(() => window.matchMedia(detailBreakpoint).matches);
+  const [windowWidth, setWindowWidth] = useState(() => window.innerWidth);
+  const [paneDraft, setPaneDraft] = useState<PaneWidths | null>(null);
+  const [savingPaneWidths, setSavingPaneWidths] = useState(false);
+  const [paneError, setPaneError] = useState('');
+  const paneWritePending = useRef(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [accountDialog, setAccountDialog] = useState<'providers' | 'accounts' | null>(null);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
@@ -160,8 +180,19 @@ function App() {
   const selectedRowRef = useRef<HTMLButtonElement>(null);
   const detailRef = useRef<HTMLHeadingElement>(null);
 
+  const compactLayout = windowWidth <= compactMaxWidth;
+  const preferredWidths = workspace?.paneWidths ?? defaultPaneWidths;
+  const activeWidths = paneDraft ?? preferredWidths;
+  const usableWidth = windowWidth - minimumPaneWidths.readerWidth;
+  const sidebarMaximum = Math.max(minimumPaneWidths.sidebarWidth, usableWidth - minimumPaneWidths.listWidth);
+  const sidebarWidth = Math.min(sidebarMaximum, activeWidths.sidebarWidth);
+  const listMaximum = Math.max(minimumPaneWidths.listWidth, usableWidth - sidebarWidth);
+  const listWidth = Math.min(listMaximum, activeWidths.listWidth);
+  const paneStyles = { '--desktop-sidebar-width': `${sidebarWidth}px`, '--desktop-list-width': `${listWidth}px` } as CSSProperties;
+
   const realAccounts = new Map(workspace?.accounts.map((item) => [item.id, item]));
   const hasRealAccounts = realAccounts.size > 0;
+  const accountIds = JSON.stringify([...realAccounts.keys()]);
   const syncTargets = workspace?.accounts.filter(({ id }) => account === null || account === id) ?? [];
   const currentInbox = inbox?.scope === account && inbox.folderId === realFolderId ? inbox : null;
   const today = dayKey.format(new Date());
@@ -173,8 +204,9 @@ function App() {
   const accountScope = activeAccount?.name ?? (realAccounts.size + ' 个邮箱账号');
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const searched = !!(terms.length || startDate || endDate);
-  const listViewKey = JSON.stringify(online ? [online.id, online.state] : [account, realFolderId, readFilter, searched]);
-  const onlineFolderId = activeAccount && realFolderId !== inboxFolderId && restrictFolder ? realFolderId : null;
+  const effectiveReadFilter = unreadView ? 'unread' : readFilter;
+  const listViewKey = JSON.stringify(online ? [online.id, online.state] : [account, realFolderId, effectiveReadFilter, unreadView, searched]);
+  const onlineFolderId = unreadView || (activeAccount && realFolderId !== inboxFolderId && restrictFolder) ? realFolderId : null;
   const onlineResults = online?.state === 'ready' ? online.result : undefined;
   const displayMessages = online ? onlineResults?.messages ?? [] : currentInbox?.rows ?? [];
   const scopedRows: Row[] = displayMessages.flatMap((message) => {
@@ -208,7 +240,17 @@ function App() {
     return (!startDate || receivedDay >= startDate) && (!endDate || receivedDay <= endDate);
   });
   const unreadCount = matches.filter((row) => row.unread).length;
-  const rows = online ? matches : matches.filter((row) => readFilter === 'all' || row.unread === (readFilter === 'unread'));
+  const rows = online ? matches : matches.filter((row) => effectiveReadFilter === 'all' || row.unread === (effectiveReadFilter === 'unread'));
+  const selecting = unreadView && !online && batchMode;
+  const selectedBatchRows = selecting ? rows.filter((row) => batchSelection.has(row.key)) : [];
+  const allResultsSelected = rows.length > 0 && selectedBatchRows.length === rows.length;
+  const batchFailures = new Map<string, { accountId: string; error: string; count: number }>();
+  for (const { accountId, error } of batchResult?.failed ?? []) {
+    const key = JSON.stringify([accountId, error]);
+    const failure = batchFailures.get(key);
+    if (failure) failure.count += 1;
+    else batchFailures.set(key, { accountId, error, count: 1 });
+  }
   const selectedIndex = rows.findIndex((row) => row.key === selectedId);
   const selected = rows[selectedIndex] ?? rows[0];
   const visibleRows = rows.slice(0, Math.max(visibleCount, selectedIndex + 1));
@@ -228,7 +270,7 @@ function App() {
     : undefined;
   const CurrentFolderIcon = folderIcons[selectedSource?.kind ?? (selectedMessage?.folderId === inboxFolderId ? 'inbox' : 'custom')];
   const compactReaderOpen = mobileDetail && selected !== undefined;
-  const inboxUnreadCount = (currentInbox?.rows ?? []).filter((row) => row.unread && row.folderId === inboxFolderId).length;
+  const inboxUnreadCount = syncTargets.reduce((total, item) => total + (inboxUnread[item.id] ?? 0), 0);
   const scopedSyncs = syncing.filter((request) => syncTargets.some(({ id }) => id === request.accountId));
   const fullSyncBusy = scopedSyncs.some(({ folderId }) => folderId === undefined);
   const syncBusy = fullSyncBusy || scopedSyncs.some(({ folderId }) => folderId === realFolderId);
@@ -284,6 +326,23 @@ function App() {
     void loadWorkspace();
   }, [loadWorkspace]);
 
+  useEffect(() => {
+    if (accountIds === '[]') {
+      setInboxUnread({});
+      setUnreadError('');
+      return;
+    }
+    let current = true;
+    void mailRequest(window.mailManager.getInboxUnread()).then((counts) => {
+      if (!current) return;
+      setInboxUnread(counts);
+      setUnreadError('');
+    }, (cause: unknown) => {
+      if (current) setUnreadError(mailError(cause, '无法读取本机未读数。'));
+    });
+    return () => { current = false; };
+  }, [accountIds, inboxRefresh]);
+
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
@@ -307,10 +366,13 @@ function App() {
   }, [hasRealAccounts, accountDialog, compose, preferencesOpen]);
 
   useEffect(() => {
-    const query = window.matchMedia(detailBreakpoint);
-    const resize = (event: MediaQueryListEvent) => setCompactLayout(event.matches);
-    query.addEventListener('change', resize);
-    return () => query.removeEventListener('change', resize);
+    function resize() {
+      const width = window.innerWidth;
+      setWindowWidth(width);
+      if (width <= compactMaxWidth && !paneWritePending.current) setPaneDraft(null);
+    }
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
   }, []);
 
   useEffect(() => {
@@ -359,6 +421,9 @@ function App() {
   }, [detailKey, detailAccountId, detailMessageId, detailFolderId, detailRefresh, recordConnectionIssue]);
 
   function resetList() {
+    batchScope.current += 1;
+    setBatchSelection(new Set());
+    setBatchResult(null);
     setVisibleCount(messagePageSize);
     setSelectedId('');
     setMobileDetail(false);
@@ -377,8 +442,10 @@ function App() {
     menuRef.current?.focus();
   }
 
-  function chooseAccount(nextAccount: string | null) {
+  function chooseAccount(nextAccount: string | null, nextUnreadView = false) {
     setAccount(nextAccount);
+    setUnreadView(nextUnreadView);
+    setBatchMode(false);
     setRealFolderId(inboxFolderId);
     setRestrictFolder(false);
     showLocalResults();
@@ -386,6 +453,8 @@ function App() {
   }
 
   function chooseRealFolder(nextFolder: MailFolder) {
+    setUnreadView(false);
+    setBatchMode(false);
     setRealFolderId(nextFolder.id);
     setRestrictFolder(false);
     showLocalResults();
@@ -414,7 +483,7 @@ function App() {
     const value = query.trim();
     const id = ++searchId.current;
     const input: MailSearchInput = {
-      accountId: account, folderId: onlineFolderId, read: readFilter,
+      accountId: account, folderId: onlineFolderId, read: effectiveReadFilter,
       ...(value && { [searchField === 'all' ? 'keyword' : searchField]: value }),
       since: startDate ? localSearchBoundary(startDate) : undefined,
       before: endDate ? localSearchBoundary(endDate, true) : undefined,
@@ -453,6 +522,62 @@ function App() {
     requestAnimationFrame(() => {
       listRef.current?.querySelector('.messages')?.children[firstNewRow]?.querySelector('button')?.focus();
     });
+  }
+
+  function toggleBatchMode() {
+    setBatchMode(!batchMode);
+    setBatchSelection(new Set());
+    setBatchResult(null);
+  }
+
+  function changeMessageActionsBusy(change: 1 | -1) {
+    pendingMessageActions.current += change;
+    setMessageActionsBusy(pendingMessageActions.current > 0);
+  }
+
+  async function markSelectedRead() {
+    if (batchPending.current || pendingMessageActions.current || !selectedBatchRows.length) return;
+    const scope = batchScope.current;
+    const refs = selectedBatchRows.map(({ message: { accountId, id } }) => ({ accountId, id }));
+    batchPending.current = true;
+    setBatchBusy(true);
+    setBatchResult(null);
+    let result: MarkInboxReadResult;
+    try {
+      result = await mailRequest(window.mailManager.markInboxRead(refs));
+    } catch (cause) {
+      const error = mailError(cause, '无法标记所选邮件，请重试。');
+      result = { updated: [], failed: refs.map((ref) => ({ ...ref, error })) };
+    } finally {
+      batchPending.current = false;
+      setBatchBusy(false);
+    }
+
+    const updatedKeys = new Set(result.updated.map((ref) => messageKey({ ...ref, folderId: inboxFolderId })));
+    if (updatedKeys.size) {
+      const changeRows = (items: MailSummary[], filter: ReadFilter = 'all') => items.flatMap((item) => {
+        if (!updatedKeys.has(messageKey(item))) return [item];
+        return filter === 'unread' ? [] : [{ ...item, unread: false }];
+      });
+      setInbox((current) => current && { ...current, rows: changeRows(current.rows) });
+      setOnline((current) => current?.state === 'ready'
+        ? { ...current, result: { ...current.result, messages: changeRows(current.result.messages, current.input.read) } }
+        : current);
+    }
+    const connectionIssues = new Map<string, Pick<MailAccount, 'status' | 'syncError'>>();
+    for (const { accountId, code, error } of result.failed) {
+      if (code === 'auth' || code === 'network') {
+        connectionIssues.set(accountId, { status: code === 'auth' ? 'reauthorize' : 'offline', syncError: error });
+      }
+    }
+    if (connectionIssues.size) setWorkspace((current) => current && { ...current,
+      accounts: current.accounts.map((item) => ({ ...item, ...connectionIssues.get(item.id) })),
+    });
+    setInboxRefresh((current) => current + 1);
+    setBatchResult(result);
+    if (scope === batchScope.current) {
+      setBatchSelection(new Set(result.failed.map((ref) => messageKey({ ...ref, folderId: inboxFolderId }))));
+    }
   }
 
   async function syncAccount(item: MailAccount, folderId?: string) {
@@ -519,6 +644,19 @@ function App() {
     setWorkspace((current) => current && { ...current, oauthConfigured: { ...current.oauthConfigured, [provider]: true } });
   }
 
+  async function changeGrouping(mode: AccountGrouping) {
+    setGroupingBusy(true);
+    setGroupingError('');
+    try {
+      await mailRequest(window.mailManager.setAccountGrouping(mode));
+      setWorkspace((current) => current && { ...current, accountGrouping: mode });
+    } catch (cause) {
+      setGroupingError(mailError(cause, '无法切换账号分组。'));
+    } finally {
+      setGroupingBusy(false);
+    }
+  }
+
   function changeTheme(next: MailTheme) {
     themeChanged.current = true;
     setTheme(next);
@@ -547,7 +685,7 @@ function App() {
       ? { ...current, result: { ...current.result, messages: changeRows(current.result.messages, current.input.read) } }
       : current);
     setInboxRefresh((current) => current + 1);
-    if (!staysInFolder || (action === 'read' && readFilter !== 'all')) {
+    if (!staysInFolder || (action === 'read' && effectiveReadFilter !== 'all')) {
       setSelectedId(rows[selectedIndex + 1]?.key ?? rows[selectedIndex - 1]?.key ?? '');
       setMobileDetail(false);
       setReturningToList(false);
@@ -556,8 +694,31 @@ function App() {
     }
   }
 
+  async function savePaneWidth(pane: keyof PaneWidths, width: number) {
+    if (paneWritePending.current) return;
+    if (preferredWidths[pane] === width) {
+      setPaneDraft(null);
+      return;
+    }
+    const widths = { ...preferredWidths, [pane]: width };
+    paneWritePending.current = true;
+    setPaneDraft(widths);
+    setSavingPaneWidths(true);
+    setPaneError('');
+    try {
+      await mailRequest(window.mailManager.setPaneWidths(widths));
+      setWorkspace((current) => current && { ...current, paneWidths: widths });
+    } catch {
+      setPaneError('无法保存栏宽，请重试。');
+    } finally {
+      paneWritePending.current = false;
+      setPaneDraft(null);
+      setSavingPaneWidths(false);
+    }
+  }
+
   return (
-    <div className="app">
+    <div className="app" style={paneStyles}>
       <header className="titlebar">
         <div className="brand">
           {workspace && (
@@ -606,7 +767,7 @@ function App() {
                   const Icon = folderIcons[item.kind];
                   return (
                     <button type="button" className="navigation-row" key={item.id} aria-label={item.name}
-                      aria-current={realFolderId === item.id ? 'page' : undefined} title={item.name}
+                      aria-current={!unreadView && realFolderId === item.id ? 'page' : undefined} title={item.name}
                       onClick={() => chooseRealFolder(item)}>
                       <Icon size={18} aria-hidden="true" /><span className="navigation-name">{item.name}</span>
                       {item.kind === 'inbox' && inboxUnreadCount > 0 && <span className="nav-count">{inboxUnreadCount}</span>}
@@ -629,37 +790,22 @@ function App() {
                       setAccountDialog('accounts');
                     }}><GearSixIcon size={17} aria-hidden="true" /></button>}
                 </div>
-                {hasRealAccounts && (
-                  <button type="button" className="navigation-row" aria-pressed={account === null} onClick={() => chooseAccount(null)}>
-                    <StackIcon size={18} aria-hidden="true" /><span className="navigation-name">所有账号</span>
-                  </button>
-                )}
-                {workspace.accounts.map((item) => {
-                  const status = syncing.some((request) => request.accountId === item.id) ? 'syncing'
-                    : item.status === 'ready' && item.syncError ? 'incomplete' : item.status;
-                  const statusLabel = status === 'syncing' ? '正在同步' : status === 'incomplete' ? '同步不完整' : accountStatuses[status];
-                  return (
-                    <button className="account-row real-account-row" type="button" key={item.id} aria-pressed={account === item.id}
-                      title={item.email + ' · ' + statusLabel} onClick={() => chooseAccount(item.id)}>
-                      <ProviderMark provider={item.provider} />
-                      <span className="account-name">
-                        <span>{item.name}</span>
-                        <small>{item.email}</small>
-                        {status !== 'ready' && <small className="connection-status" data-status={status}>{statusLabel}</small>}
-                      </span>
-                    </button>
-                  );
-                })}
-                {!hasRealAccounts && <p className="sidebar-empty">暂无邮箱账号</p>}
+                <AccountNavigation accounts={workspace.accounts} grouping={workspace.accountGrouping} groupingBusy={groupingBusy}
+                  groupingError={groupingError} unread={inboxUnread} unreadError={unreadError} account={account} unreadView={unreadView}
+                  syncing={syncing} chooseAccount={chooseAccount} onGroupingChange={(mode) => void changeGrouping(mode)}
+                  retryUnread={() => setInboxRefresh((current) => current + 1)} />
               </div>
             </nav>
           )}
         </aside>
+        {workspace && !compactLayout && <PaneSeparator pane="sidebarWidth" width={sidebarWidth} maximum={sidebarMaximum} saving={savingPaneWidths}
+          onPreview={(width) => setPaneDraft(width === null ? null : { ...preferredWidths, sidebarWidth: width })}
+          onCommit={(width) => void savePaneWidth('sidebarWidth', width)} />}
 
-        <section className="mail-list" aria-labelledby="list-title">
+        <section className="mail-list" id="mail-list-pane" aria-labelledby="list-title">
           <header className="list-header">
             <div className="list-title-row">
-              <h1 id="list-title">{online ? '邮箱搜索结果' : searched ? '本机搜索结果' : currentFolder}</h1>
+              <h1 id="list-title">{online ? '邮箱搜索结果' : unreadView ? '全部未读' : searched ? '本机搜索结果' : currentFolder}</h1>
               {hasRealAccounts && !online && (
                 <button type="button" className="quiet-button sync-button" disabled={fullSyncBusy} aria-busy={fullSyncBusy || undefined}
                   title={activeAccount ? '同步当前账号的所有可访问文件夹' : '同步所有账号的可访问文件夹'}
@@ -677,19 +823,21 @@ function App() {
                 </p>
                 {online
                   ? <p className="local-scope">邮箱服务器 · {online.input.folderId ? currentFolder : '常用文件夹 · 跳过垃圾邮件和废纸篓'} · 每账号最多 {searchLimit} 封</p>
-                  : <p className="local-scope">本机邮件索引</p>}
+                  : <p className="local-scope">{unreadView ? '本机收件箱索引' : '本机邮件索引'}</p>}
                 {activeAccount && !online && <AccountStatus account={{ ...activeAccount,
                   lastSyncAt: coverage[0].lastSyncAt ?? null,
                   syncError: activeAccount.status === 'ready' ? null : activeAccount.syncError,
                 }} />}
                 <div className="filter-toolbar">
-                  <div className="read-filter" role="group" aria-label="按已读状态筛选">
-                    <button type="button" aria-pressed={readFilter === 'all'} onClick={() => chooseReadFilter('all')}>全部</button>
-                    <button type="button" aria-pressed={readFilter === 'unread'} onClick={() => chooseReadFilter('unread')}>
-                      未读{!online && <span>{unreadCount}</span>}
-                    </button>
-                    <button type="button" aria-pressed={readFilter === 'read'} onClick={() => chooseReadFilter('read')}>已读</button>
-                  </div>
+                  {unreadView ? !online && <button type="button" className="quiet-button" disabled={batchBusy || (!selecting && !rows.length)}
+                    onClick={toggleBatchMode}>{selecting ? '退出选择' : '选择邮件'}</button> :
+                    <div className="read-filter" role="group" aria-label="按已读状态筛选">
+                      <button type="button" aria-pressed={readFilter === 'all'} onClick={() => chooseReadFilter('all')}>全部</button>
+                      <button type="button" aria-pressed={readFilter === 'unread'} onClick={() => chooseReadFilter('unread')}>
+                        未读{!online && <span>{unreadCount}</span>}
+                      </button>
+                      <button type="button" aria-pressed={readFilter === 'read'} onClick={() => chooseReadFilter('read')}>已读</button>
+                    </div>}
                   <button type="button" className="icon-button filter-button" aria-label="搜索筛选" title="搜索筛选"
                     aria-expanded={filtersOpen} aria-controls="search-filters" onClick={() => setFiltersOpen(!filtersOpen)}>
                     <FunnelSimpleIcon size={17} aria-hidden="true" />
@@ -730,9 +878,19 @@ function App() {
                     {online && <button type="button" className="text-button" onClick={showLocalResults}>返回本机结果</button>}
                   </div>
                 </div>
+                {selecting && <div className="batch-toolbar" role="group" aria-label="批量标为已读" aria-busy={batchBusy}>
+                  <button type="button" className="text-button" disabled={batchBusy || !rows.length}
+                    onClick={() => setBatchSelection(allResultsSelected ? new Set() : new Set(rows.map(({ key }) => key)))}>
+                    {allResultsSelected ? '取消全选' : '全选当前筛选结果'}
+                  </button>
+                  <span className="batch-selected-count" role="status">已选 {selectedBatchRows.length} 封</span>
+                  <button type="button" className="quiet-button" disabled={batchBusy || messageActionsBusy || !selectedBatchRows.length}
+                    onClick={() => void markSelectedRead()}>{batchBusy ? '正在标记…' : '批量标为已读'}</button>
+                </div>}
               </>
             )}
           </header>
+          {paneError && <p className="workspace-error" role="alert">{paneError}</p>}
           {notice && <p className="workspace-notice" role="status">{notice}</p>}
           {!online && !!unavailable.length && <p className="workspace-error" role="status">
             当前未能检查 {unavailable.map(({ item }) => item.name + '（' + item.email + '）').join('、')}。
@@ -752,6 +910,16 @@ function App() {
           </p>}
           <div className="list-scroll" ref={listRef}>
             <div className="mail-list-content" key={listViewKey}>
+              {batchResult && <div className="batch-result">
+                <p className="workspace-notice" role="status">已将 {batchResult.updated.length} 封邮件标为已读。
+                  {batchResult.failed.length > 0 && ` ${batchResult.failed.length} 封标记失败。`}</p>
+                {batchFailures.size > 0 && <ul className="batch-failures" aria-label="批量标记失败账号和原因">
+                  {[...batchFailures].map(([key, failure]) => {
+                    const source = realAccounts.get(failure.accountId);
+                    return <li className="batch-failure" key={key}>{source ? `${source.name}（${source.email}）` : '已移除的账号'} · {failure.count} 封：{failure.error}</li>;
+                  })}
+                </ul>}
+              </div>}
               {onlineResults && <SearchCoveragePanel coverage={onlineResults.coverage} accounts={realAccounts} hasResults={rows.length > 0} />}
               {rows.length > 0 ? <>
                 <ul className="messages" aria-label="邮件">
@@ -759,7 +927,19 @@ function App() {
                     const isSelected = selected?.key === row.key;
                     const date = new Date(row.receivedAt);
                     return (
-                      <li key={row.key}>
+                      <li key={row.key} className={selecting ? 'message-with-checkbox' : undefined}>
+                        {selecting && <label className="batch-checkbox">
+                          <input type="checkbox" checked={batchSelection.has(row.key)} disabled={batchBusy}
+                            aria-label={`选择 ${row.subject}（${row.source.name}）`} onChange={(event) => {
+                              const { checked } = event.currentTarget;
+                              setBatchSelection((current) => {
+                                const next = new Set(current);
+                                if (checked) next.add(row.key);
+                                else next.delete(row.key);
+                                return next;
+                              });
+                            }} />
+                        </label>}
                         <button type="button" className="message-row" aria-label={row.subject}
                           aria-description={row.sender + '，' + row.source.name + '，' + row.source.email + '，' + row.folder + '，' + (row.unread ? '未读' : '已读')}
                           aria-current={isSelected ? 'true' : undefined} ref={isSelected ? selectedRowRef : undefined}
@@ -813,6 +993,8 @@ function App() {
                 <EmptyState title="未找到匹配的邮件" action={<button type="button" className="quiet-button" onClick={clearSearch}>清除搜索</button>}>
                   搜索范围为当前账号视图中已同步到本机的邮件。
                 </EmptyState>
+              ) : unreadView ? (
+                <EmptyState title="没有未读邮件" />
               ) : readFilter !== 'all' ? (
                 <EmptyState title={readFilter === 'unread' ? '没有未读邮件' : '没有已读邮件'}
                   action={<button type="button" className="quiet-button" onClick={() => chooseReadFilter('all')}>查看全部</button>} />
@@ -823,6 +1005,9 @@ function App() {
           </div>
         </section>
 
+        {workspace && !compactLayout && <PaneSeparator pane="listWidth" width={listWidth} maximum={listMaximum} saving={savingPaneWidths}
+          onPreview={(width) => setPaneDraft(width === null ? null : { ...preferredWidths, listWidth: width })}
+          onCommit={(width) => void savePaneWidth('listWidth', width)} />}
         <section className="reading-pane" aria-label="邮件阅读区">
           <header className="reading-bar">
             {selected && (
@@ -851,6 +1036,7 @@ function App() {
             canArchive={realAccounts.get(liveSelection.accountId)?.provider === 'gmail'
               || (detailSource?.canMoveFrom === true && detailSource.kind !== 'archive')}
             folderError={detailFolders?.error} retryFolders={() => loadFolders(liveSelection.accountId)}
+            disabled={batchBusy} onPendingChange={changeMessageActionsBusy}
             onResult={applyMessageAction} onConnectionIssue={recordConnectionIssue} />}
           <div className="reading-scroll" key={selected?.key} data-message-ready={Boolean(liveDetail)}>
             {liveDetail ? (

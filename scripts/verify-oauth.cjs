@@ -351,6 +351,43 @@ test('Gmail scopes folder searches, limits results and modifies only the intende
   }
 });
 
+test('Gmail confirms empty batch-modify responses and reports rejected batches independently', async () => {
+  const ids = Array.from({ length: 2001 }, (_, index) => `message-${index}`);
+  const updated = [];
+  const failed = [];
+  let calls = 0;
+  let tokens = 0;
+  globalThis.fetch = async (input, options) => {
+    assert.equal(input, 'https://gmail.googleapis.com/gmail/v1/users/me/messages/batchModify');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.headers.Authorization, 'Bearer to-test');
+    const offset = calls++ * 1000;
+    assert.deepEqual(JSON.parse(options.body), { ids: ids.slice(offset, offset + 1000), removeLabelIds: ['UNREAD'] });
+    if (offset === 1000) return new Response('private error information', { status: 400 });
+    return new Response(null, { status: 204 });
+  };
+  try {
+    const adapter = createGmailAdapter(async () => {
+      tokens++;
+      return 'to-test';
+    });
+    await adapter.markInboxRead(ids, (outcomes) => {
+      for (const { id, error } of outcomes) {
+        if (error) {
+          assert.doesNotMatch(error, /private error information/u);
+          failed.push(id);
+        } else updated.push(id);
+      }
+    });
+    assert.equal(calls, 3);
+    assert.equal(tokens, 1);
+    assert.deepEqual(updated, [...ids.slice(0, 1000), ids.at(-1)]);
+    assert.deepEqual(failed, ids.slice(1000, 2000));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('Gmail lists metadata, reads MIME on demand, downloads one file, and emits threaded MIME with Bcc', async () => {
   const since = new Date('2026-10-30T00:00:00.000Z');
   const headers = [
@@ -366,13 +403,30 @@ test('Gmail lists metadata, reads MIME on demand, downloads one file, and emits 
     id: 'main', threadId: 'original-thread', labelIds: ['INBOX', 'UNREAD'],
     internalDate: String(new Date('2026-11-27T00:00:00.000Z').getTime()), snippet: 'Gmail snippet',
   };
+  const cid = { name: 'Content-ID', value: '<card@example.test>' };
+  const attachedMessage = 'From: forward@example.test\r\nSubject: Forwarded message\r\n\r\nAttached email.';
   const full = { ...message, payload: { mimeType: 'multipart/mixed', headers, parts: [
     { partId: '0', mimeType: 'multipart/alternative', parts: [
       { partId: '0.0', mimeType: 'text/plain', body: { data: encode('plain body') } },
-      { partId: '0.1', mimeType: 'text/html', body: { attachmentId: 'external-body' } },
+      { partId: '0.1', mimeType: 'multipart/related', parts: [
+        { partId: '0.1.0', mimeType: 'text/html', body: { attachmentId: 'unused-body' } },
+        { partId: '0.1.1', mimeType: 'image/gif', headers: [cid], filename: 'unused.gif',
+          body: { attachmentId: 'unused-image', size: 11 } },
+      ] },
+      { partId: '0.2', mimeType: 'multipart/related',
+        headers: [{ name: 'Content-Type', value: 'multipart/related; start="<body@example.test>"' }], parts: [
+          { partId: '0.2.0', mimeType: 'image/gif', headers: [cid], filename: 'card.gif',
+            body: { attachmentId: 'chosen-image', size: 11 } },
+          { partId: '0.2.1', mimeType: 'text/html', headers: [{ name: 'Content-ID', value: '<body@example.test>' }],
+            body: { attachmentId: 'external-body' } },
+        ],
+      },
     ] },
     { partId: '1', mimeType: 'application/pdf', filename: '报告.pdf', body: { attachmentId: 'pdf/+ID', size: 4 } },
     { partId: '2', mimeType: 'text/plain', filename: 'inline.txt', body: { data: encode('inline bytes'), size: 12 } },
+    { partId: '3', mimeType: 'message/rfc822', body: { data: encode(attachedMessage) }, parts: [
+      { partId: '3.0', mimeType: 'text/plain', body: { attachmentId: 'attached-body' } },
+    ] },
   ] } };
   const attachmentPaths = [];
   let sendBody;
@@ -402,7 +456,13 @@ test('Gmail lists metadata, reads MIME on demand, downloads one file, and emits 
     if (path.startsWith('messages/main/attachments/')) {
       const id = decodeURIComponent(path.split('/').at(-1));
       attachmentPaths.push(id);
-      return Response.json({ data: encode(id === 'external-body' ? '<p>body</p><script>raw</script>' : 'file') });
+      const content = new Map([
+        ['external-body', '<p>body</p><script>raw</script>'],
+        ['chosen-image', 'chosen card'],
+        ['pdf/+ID', 'file'],
+      ]).get(id);
+      assert.notEqual(content, undefined, 'unexpected body or image download: ' + id);
+      return Response.json({ data: encode(content) });
     }
     assert.equal(path, 'messages/send');
     assert.equal(options.method, 'POST');
@@ -429,13 +489,22 @@ test('Gmail lists metadata, reads MIME on demand, downloads one file, and emits 
     assert.deepEqual(detail.references, ['<past@example.test>']);
     assert.deepEqual(detail.recipients.map(({ address }) => address), ['one@example.test', 'two@example.test']);
     assert.deepEqual(detail.replyTo.map(({ address }) => address), ['reply@example.test']);
-    assert.deepEqual(detail.attachments.map(({ name }) => name), ['报告.pdf', 'inline.txt']);
+    assert.deepEqual(detail.attachments.map(({ name }) => name), ['unused.gif', 'card.gif', '报告.pdf', 'inline.txt', '邮件.eml']);
     assert.deepEqual(attachmentPaths, ['external-body']);
-    const file = await adapter.readAttachment('main', detail.attachments[0].id);
-    const inline = await adapter.readAttachment('main', detail.attachments[1].id);
+    const formatted = await adapter.readMessage('main', undefined, async (html, images) => {
+      assert.equal(html, '<p>body</p><script>raw</script>');
+      assert.deepEqual(images.map(({ contentId }) => contentId), ['<card@example.test>']);
+      assert.equal((await images[0].load(100)).toString(), 'chosen card');
+      return '<p>body</p>';
+    });
+    assert.equal(formatted.html, '<p>body</p>');
+    const file = await adapter.readAttachment('main', 'part:1');
+    const inline = await adapter.readAttachment('main', 'part:2');
+    const forwarded = await adapter.readAttachment('main', 'part:3');
     assert.deepEqual(file, { name: '报告.pdf', content: Buffer.from('file') });
     assert.deepEqual(inline, { name: 'inline.txt', content: Buffer.from('inline bytes') });
-    assert.deepEqual(attachmentPaths, ['external-body', 'pdf/+ID']);
+    assert.deepEqual(forwarded, { name: '邮件.eml', content: Buffer.from(attachedMessage) });
+    assert.deepEqual(attachmentPaths, ['external-body', 'external-body', 'chosen-image', 'pdf/+ID']);
     await writeFile(filename, 'local contents');
     await adapter.send({
       from: { address: 'user@example.test' }, to: ['reply@example.test'], cc: [], bcc: ['blind@example.test'],

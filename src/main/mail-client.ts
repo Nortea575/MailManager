@@ -6,8 +6,9 @@ import { basename } from 'node:path';
 import { convert } from 'html-to-text';
 import { attachmentLimit, inboxFolderId, searchLimit } from '../shared/mail';
 import type {
-  AddAccountInput, MailAccount, MailDetail, MailFolder, MailSearchInput, MailSearchResult, MailSummary,
-  MailStorageStats, OAuthClientInput, OAuthProviderId, PickedAttachment, SearchCoverage, SendMailInput,
+  AddAccountInput, InboxMessageRef, MailAccount, MailDetail, MailFolder, MailSearchInput, MailSearchResult,
+  MailStorageStats, MailSummary, MarkInboxReadResult, OAuthClientInput, OAuthProviderId, PickedAttachment,
+  SearchCoverage, SendMailInput,
 } from '../shared/mail';
 import { MailError } from './adapter';
 import type { ImapCredential, MailAdapter, OAuthClientConfiguration, OutgoingMail } from './adapter';
@@ -87,6 +88,13 @@ export class MailClient {
       const displayName = name || account.email;
       this.workspace.renameAccount(id, displayName);
       return publicAccount({ ...account, name: displayName });
+    });
+  }
+
+  setAccountGroup(id: string, groupName: string): Promise<MailAccount> {
+    return this.withAccount(id, async (account) => {
+      this.workspace.setAccountGroup(id, groupName);
+      return publicAccount({ ...account, groupName: groupName || undefined });
     });
   }
 
@@ -236,15 +244,55 @@ export class MailClient {
     return this.withAccount(id, async (account) => {
       this.message(id, folderId, messageId);
       await (await this.adapter(account)).setRead(folderId, messageId, read);
-      const sharedFolders = account.provider === 'gmail';
-      this.workspace.setCachedRead(id, sharedFolders ? null : folderId, messageId, read);
-      for (const message of this.onlineMessages.values()) {
-        if (message.accountId === id && message.id === messageId && (sharedFolders || message.folderId === folderId)) {
-          message.unread = !read;
-        }
-      }
+      this.cacheRead(account, folderId, new Set([messageId]), read);
       return null;
     });
+  }
+
+  async markInboxRead(refs: InboxMessageRef[]): Promise<MarkInboxReadResult> {
+    const byAccount = new Map<string, Set<string>>();
+    for (const { accountId, id } of refs) {
+      let ids = byAccount.get(accountId);
+      if (!ids) {
+        ids = new Set();
+        byAccount.set(accountId, ids);
+      }
+      ids.add(id);
+    }
+
+    const results = await Promise.all(Array.from(byAccount, async ([accountId, pending]) => {
+      const updated: MarkInboxReadResult['updated'] = [];
+      const failed: MarkInboxReadResult['failed'] = [];
+      try {
+        await this.withAccount(accountId, async (account) => {
+          for (const id of pending) {
+            if (this.cachedMessage(accountId, inboxFolderId, id)) continue;
+            pending.delete(id);
+            failed.push({ accountId, id, error: '此邮件已不在收件箱，请同步后重试。' });
+          }
+          if (!pending.size) return;
+
+          await (await this.adapter(account)).markInboxRead([...pending], (outcomes) => {
+            const confirmed = new Set<string>();
+            for (const { id, error } of outcomes) if (!error) confirmed.add(id);
+            if (confirmed.size) this.cacheRead(account, inboxFolderId, confirmed, true);
+            for (const { id, error } of outcomes) {
+              pending.delete(id);
+              if (error) failed.push({ accountId, id, error });
+              else updated.push({ accountId, id });
+            }
+          });
+        });
+      } catch (error) {
+        if (!(error instanceof MailError)) throw error;
+        for (const id of pending) failed.push({ accountId, id, error: error.message, code: error.code });
+      }
+      return { updated, failed };
+    }));
+    return {
+      updated: results.flatMap(({ updated }) => updated),
+      failed: results.flatMap(({ failed }) => failed),
+    };
   }
 
   archiveMail(id: string, folderId: string, messageId: string): Promise<null> {
@@ -375,10 +423,24 @@ export class MailClient {
   }
 
   private message(id: string, folderId: string, messageId: string): MailSummary {
-    const message = this.onlineMessages.get(messageKey(id, folderId, messageId))
-      ?? this.workspace.getMessage(id, folderId, messageId);
+    const message = this.cachedMessage(id, folderId, messageId);
     if (!message) throw new MailError('missing', '此邮件已不在当前列表，请同步或重新搜索后重试。');
     return message;
+  }
+
+  private cachedMessage(id: string, folderId: string, messageId: string): MailSummary | undefined {
+    return this.onlineMessages.get(messageKey(id, folderId, messageId))
+      ?? this.workspace.getMessage(id, folderId, messageId);
+  }
+
+  private cacheRead(account: StoredAccount, folderId: string, ids: ReadonlySet<string>, read: boolean): void {
+    const sharedFolders = account.provider === 'gmail';
+    this.workspace.setCachedRead(account.id, sharedFolders ? null : folderId, ids, read);
+    for (const message of this.onlineMessages.values()) {
+      if (message.accountId === account.id && ids.has(message.id) && (sharedFolders || message.folderId === folderId)) {
+        message.unread = !read;
+      }
+    }
   }
 
   private evictMessage(id: string, folderId: string, messageId: string): void {

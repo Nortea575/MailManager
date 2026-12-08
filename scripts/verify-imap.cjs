@@ -32,6 +32,7 @@ const mixedStructure = '((' + plainStructure + htmlStructure + ' "ALTERNATIVE" N
   + attachmentStructure + ' "MIXED" NIL NIL NIL)';
 const historySubject = 'Historical project milestone';
 const historySender = 'historian@example.test';
+const styledWebAddress = 'https://mail.example.test/open?token=x%2By&mode=mail#details';
 const day = 86_400_000;
 
 function fixtureMessages(subject, now) {
@@ -88,6 +89,14 @@ function imapArguments(value) {
   return [...value.matchAll(/"(?:[^"\\]|\\.)*"|[^ ]+/gu)].map(([part]) => part[0] === '"' ? JSON.parse(part) : part);
 }
 
+function uidMatcher(sequence) {
+  const ranges = sequence.split(',').map(part => {
+    const [first, last = first] = part.split(':').map(Number);
+    return [Math.min(first, last), Math.max(first, last)];
+  });
+  return uid => ranges.some(([first, last]) => uid >= first && uid <= last);
+}
+
 function searchPredicate(query) {
   const tokens = imapArguments(query);
   if (tokens[0] === 'CHARSET') tokens.splice(0, 2);
@@ -127,6 +136,8 @@ async function startMailFixture({
   moveCapability = 'MOVE',
   styledReading = false,
   olderMessages = 0,
+  olderUnreadMessages = 0,
+  quota,
 } = {}) {
   const directory = await mkdtemp(resolve(tmpdir(), 'mailmanager-imap-'));
   const caPath = resolve(directory, 'ca.pem');
@@ -143,28 +154,35 @@ async function startMailFixture({
     const template = messages[1];
     for (let index = 0; index < olderMessages; index++) {
       messages.push({ ...template, uid: 100 + index, date: new Date(now - (60 + index) * day),
-        subject: '早期邮件 ' + (index + 1) });
+        subject: '早期邮件 ' + (index + 1), flags: index < olderUnreadMessages ? '' : template.flags });
     }
     folders.get('INBOX').nextUid = 100 + olderMessages;
   }
   if (styledReading) {
+    const address = styledWebAddress.replaceAll('&', '&amp;');
+    const plain = Buffer.from('caf=E9\r\n' + styledWebAddress.replaceAll('=', '=3D'));
     const formatted = Buffer.from('<style>.fixture-card{background-color:#d4e4ff;border-radius:18px}</style><div id="reader-fixture" style="min-height:100vh">'
       + '<table width="520" align="center"><tr><td class="fixture-card" style="padding:18px">'
-      + '<p>本机邮件正文</p><img src="cid:reader@fixture.test" alt="邮件内嵌图片" width="40" height="28"></td></tr></table>'
-      + '<p>用来验证长邮件只有一个滚动区的正文。</p>'.repeat(56) + '<p>长邮件正文结束</p></div>');
+      + '<p>本机邮件正文</p><p><a href="' + address + '">打开邮件网页</a> <a href="#reader-end">前往正文末尾</a></p>'
+      + '<a href="' + address + '"><img src="cid:reader@fixture.test" alt="邮件内嵌图片" width="40" height="28"></a></td></tr></table>'
+      + '<p>用来验证长邮件只有一个滚动区的正文。</p>'.repeat(56) + '<p id="reader-end">长邮件正文结束</p></div>');
     const picture = 'R0lGODlhAQABAIAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==';
-    const styledStructure = '("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "8BIT" ' + formatted.length + ' 1 NIL NIL NIL)';
+    const styledPlainStructure = plainStructure.replace(' 6 1 NIL', ' ' + plain.length + ' 2 NIL');
+    const styledStructure = '("TEXT" "HTML" ("CHARSET" "UTF-8") "<body@fixture.test>" NIL "8BIT" '
+      + formatted.length + ' 1 NIL NIL NIL)';
     const inlineStructure = '("IMAGE" "GIF" ("NAME" "card.gif") "<reader@fixture.test>" NIL "BASE64" ' + picture.length
       + ' NIL ("INLINE" ("FILENAME" "card.gif")) NIL NIL)';
-    messages[0].structure = '((' + plainStructure + '(' + styledStructure + inlineStructure
-      + ' "RELATED" ("TYPE" "text/html") NIL NIL) "ALTERNATIVE" NIL NIL NIL)' + attachmentStructure + ' "MIXED" NIL NIL NIL)';
+    messages[0].structure = '((' + styledPlainStructure + htmlStructure + '(' + inlineStructure + styledStructure
+      + ' "RELATED" ("TYPE" "text/html" "START" "<body@fixture.test>") NIL NIL) "ALTERNATIVE" NIL NIL NIL)'
+      + attachmentStructure + ' "MIXED" NIL NIL NIL)';
     messages[0].parts = {
-      '1.1': messages[0].parts['1.1'], '1.1.MIME': plainHeader,
-      '1.2.1': formatted, '1.2.1.MIME': htmlHeader,
-      '1.2.2': Buffer.from(picture), '1.2.2.MIME': Buffer.from(
+      '1.1': plain, '1.1.MIME': plainHeader,
+      '1.2': html, '1.2.MIME': htmlHeader,
+      '1.3.1': Buffer.from(picture), '1.3.1.MIME': Buffer.from(
         'Content-Type: image/gif; name="card.gif"\r\nContent-ID: <reader@fixture.test>\r\n'
         + 'Content-Disposition: inline; filename="card.gif"\r\nContent-Transfer-Encoding: base64\r\n\r\n',
       ),
+      '1.3.2': formatted, '1.3.2.MIME': Buffer.from('Content-Type: text/html; charset=utf-8\r\nContent-ID: <body@fixture.test>\r\n\r\n'),
       2: messages[0].parts[2], '2.MIME': attachmentHeader,
     };
   }
@@ -173,7 +191,7 @@ async function startMailFixture({
   const downloadedParts = [];
   const searches = [];
   const operations = [];
-  const state = { rejectSearch: false, failedFolders: new Set(), smtpResponse: 'accept' };
+  const state = { rejectSearch: false, rejectStore: false, failedFolders: new Set(), smtpResponse: 'accept' };
   let authenticated = 0;
 
   const imap = tls.createServer({ key, cert }, socket => {
@@ -212,7 +230,11 @@ async function startMailFixture({
         switch (command) {
           case 'CAPABILITY':
             response = '* CAPABILITY IMAP4rev1 ID AUTH=XOAUTH2 SASL-IR SPECIAL-USE ACL'
-              + (moveCapability ? ' ' + moveCapability : '') + '\r\n';
+              + (moveCapability ? ' ' + moveCapability : '') + (quota ? ' QUOTA' : '') + '\r\n';
+            break;
+          case 'GETQUOTAROOT':
+            assert.ok(quota, 'Quota is disabled for this fixture');
+            response = '* QUOTAROOT "INBOX" "mailbox"\r\n* QUOTA "mailbox" (STORAGE ' + quota[0] + ' ' + quota[1] + ')\r\n';
             break;
           case 'ID':
             response = '* ID ("name" "Mail fixture" "vendor" "MailManager")\r\n';
@@ -283,7 +305,23 @@ async function startMailFixture({
               else response = '* SEARCH ' + folder.messages.filter(searchPredicate(query)).map(message => message.uid).join(' ') + '\r\n';
               break;
             }
-            if (/^(?:STORE|MOVE|COPY|EXPUNGE) /u.test(args)) {
+            if (args.startsWith('STORE ')) {
+              assert.ok(!readOnly, 'Cannot write a read-only folder');
+              const [, range, target, flag] = /^STORE ([\d:,]+) ([+-]FLAGS\.SILENT) \((\\Seen|\\Deleted)\)$/u.exec(args);
+              const matches = uidMatcher(range);
+              for (const message of folder.messages) {
+                if (!matches(message.uid)) continue;
+                operations.push({ command: 'UID STORE', folderId: selectedId, uid: message.uid, target });
+                if (state.rejectStore) continue;
+                const flags = new Set(message.flags.split(' ').filter(Boolean));
+                if (target[0] === '+') flags.add(flag);
+                else flags.delete(flag);
+                message.flags = [...flags].join(' ');
+              }
+              if (state.rejectStore) status = 'NO private fixture server response';
+              break;
+            }
+            if (/^(?:MOVE|COPY|EXPUNGE) /u.test(args)) {
               assert.ok(!readOnly, 'Cannot write a read-only folder');
               const [operation, rawUid, target] = imapArguments(args);
               const uid = Number(rawUid);
@@ -291,13 +329,7 @@ async function startMailFixture({
               operations.push({ command: 'UID ' + operation, folderId: selectedId, uid, target });
               if (index === -1) break;
               const message = folder.messages[index];
-              if (operation === 'STORE') {
-                const [, flag] = /^\w+ \d+ [+-]FLAGS\.SILENT \((\\Seen|\\Deleted)\)$/u.exec(args);
-                const flags = new Set(message.flags.split(' ').filter(Boolean));
-                if (target[0] === '+') flags.add(flag);
-                else flags.delete(flag);
-                message.flags = [...flags].join(' ');
-              } else if (operation === 'COPY' || operation === 'MOVE') {
+              if (operation === 'COPY' || operation === 'MOVE') {
                 const destination = folders.get(target);
                 assert.ok(destination?.rights.includes('i'), 'Invalid move target');
                 const assigned = destination.nextUid++;
@@ -317,11 +349,9 @@ async function startMailFixture({
             assert.match(args, /^FETCH /);
             assert.doesNotMatch(args, /\bBODY\[/i);
             const [, range, query] = /^FETCH ([\d:,]+) (.+)$/.exec(args);
+            const matches = uidMatcher(range);
             for (const [index, message] of folder.messages.entries()) {
-              if (!range.split(',').some(part => {
-                const [first, last = first] = part.split(':').map(Number);
-                return message.uid >= first && message.uid <= last;
-              })) continue;
+              if (!matches(message.uid)) continue;
               const items = ['UID ' + message.uid];
               if (query.includes('FLAGS')) items.push('FLAGS (' + message.flags + ')');
               if (query.includes('INTERNALDATE')) items.push('INTERNALDATE ' + quote(imapDate(message.date)));
@@ -424,7 +454,7 @@ async function startMailFixture({
   };
 }
 
-module.exports = { startMailFixture, historySubject, historySender };
+module.exports = { startMailFixture, historySubject, historySender, styledWebAddress };
 
 async function verify() {
   const { createImapAdapter } = require('../dist/desktop/main/adapters/imap.js');
@@ -576,6 +606,24 @@ async function verify() {
     await adapter.setRead('Projects', '75:9', true);
     assert.equal(projectMessages[0].flags, '\\Seen');
     await assert.rejects(adapter.setRead('Shared', '79:10', false), safeError('invalid', /只读/));
+
+    const rejected = [];
+    state.rejectStore = true;
+    await adapter.markInboxRead(['73:9'], batch => rejected.push(...batch));
+    state.rejectStore = false;
+    assert.deepEqual(rejected.map(({ id }) => id), ['73:9']);
+    assert.match(rejected[0].error, /未确认/);
+    assert.equal(messages[0].flags, '');
+
+    const beforeBatch = fixture.operations.length;
+    const outcomes = [];
+    await adapter.markInboxRead(['77:12', '73:9', '73:10', '73:999'], batch => outcomes.push(...batch));
+    assert.deepEqual(outcomes.filter(({ error }) => !error), [{ id: '73:9' }, { id: '73:10' }]);
+    assert.deepEqual(outcomes.filter(({ error }) => error).map(({ id }) => id), ['77:12', '73:999']);
+    assert.deepEqual(fixture.operations.slice(beforeBatch).map(({ uid }) => uid), [9, 10]);
+    assert.equal(messages[0].flags, '\\Seen');
+    assert.equal(messages[1].flags, '\\Seen');
+
     await assert.rejects(adapter.move('INBOX', '73:9', 'Shared'), safeError('invalid'));
     await adapter.move('INBOX', '73:9', 'Projects');
     assert.deepEqual(fixture.operations.at(-1), { command: 'UID MOVE', folderId: 'INBOX', uid: 9, target: 'Projects' });
@@ -613,12 +661,27 @@ async function verify() {
     await assert.rejects(adapter.send(outgoing), safeError('send', /可能已经发出/));
     assert.equal(received.length, 4);
 
-    const oauth = await startMailFixture({ credential: { kind: 'oauth', accessToken: 'fake-access-token' }, smtpSecurity: 'tls' });
+    const oauth = await startMailFixture({
+      credential: { kind: 'oauth', accessToken: 'fake-access-token' }, smtpSecurity: 'tls', styledReading: true,
+    });
     try {
       tls.setDefaultCACertificates([...currentCas, await readFile(oauth.caPath, 'utf8')]);
-      await createImapAdapter(oauth.connection, async () => oauth.credential).test();
+      const client = createImapAdapter(oauth.connection, async () => oauth.credential);
+      await client.test();
       assert.equal(oauth.authenticated, 1);
       assert.equal(oauth.received.length, 0);
+      const raw = await client.readMessage('73:9');
+      assert.equal(raw.text.replaceAll('\r\n', '\n'), 'café\n' + styledWebAddress);
+      assert.equal(raw.html.match(/本机邮件正文/gu).length, 1);
+      assert.deepEqual(oauth.downloadedParts.map(({ part }) => part), ['1.1', '1.3.2']);
+      const formatted = await client.readMessage('73:9', undefined, async (html, images) => {
+        assert.match(html, /id="reader-end"/u);
+        assert.deepEqual(images.map(({ contentId }) => contentId), ['<reader@fixture.test>']);
+        assert.equal((await images[0].load(1024)).subarray(0, 6).toString(), 'GIF89a');
+        return '<p>选中的正文</p>';
+      });
+      assert.equal(formatted.html, '<p>选中的正文</p>');
+      assert.deepEqual(oauth.downloadedParts.map(({ part }) => part), ['1.1', '1.3.2', '1.1', '1.3.2', '1.3.1']);
     } finally {
       await oauth.close();
     }

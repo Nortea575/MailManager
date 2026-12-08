@@ -1,10 +1,12 @@
 import { simpleParser, type EmailAddress } from 'mailparser';
 import MailComposer from 'nodemailer/lib/mail-composer';
 import { parseHeaderValue } from 'nodemailer/lib/mime-funcs';
-import { inboxFolder, searchLimit, type MailAddress, type MailAttachment, type MailFolder, type MailSearchFilters, type MessageHeader } from '../../shared/mail';
-import { MailError, type AdapterSearchResult, type InlineMailImage, type MailAdapter } from '../adapter';
+import { inboxFolder, searchLimit, type MailAddress, type MailFolder, type MailSearchFilters, type MessageHeader } from '../../shared/mail';
+import { MailError, type AdapterSearchResult, type MailAdapter } from '../adapter';
+import { readMimeBody, selectMimeParts, type MimePart } from '../mime-parts';
 
 const gmailApi = 'https://gmail.googleapis.com/gmail/v1/users/me/';
+const sendUnknown = '未能确认 Gmail 是否已发送邮件。重试前请先检查 Gmail 的已发送邮件。';
 const allMail: MailFolder = { id: 'gmail:all', name: '全部邮件', kind: 'all', canMoveFrom: false, canMoveTo: false };
 const systemFolders: MailFolder[] = [
   inboxFolder,
@@ -56,9 +58,8 @@ interface GmailLabel {
   type: 'system' | 'user';
 }
 
-async function gmailRequest<T>(accessToken: string, path: string, body?: object): Promise<T> {
+async function gmailResponse(accessToken: string, path: string, body?: object): Promise<Response> {
   const sending = path === 'messages/send';
-  const sendUnknown = '未能确认 Gmail 是否已发送邮件。重试前请先检查 Gmail 的已发送邮件。';
   let response: Response;
   try {
     response = await fetch(`${gmailApi}${path}`, {
@@ -95,10 +96,15 @@ async function gmailRequest<T>(accessToken: string, path: string, body?: object)
     throw new MailError('network', 'Gmail 暂时无法完成访问，请稍后重试。');
   }
 
+  return response;
+}
+
+async function gmailRequest<T>(accessToken: string, path: string, body?: object): Promise<T> {
+  const response = await gmailResponse(accessToken, path, body);
   try {
     return await response.json() as T;
   } catch {
-    throw new MailError('network', sending ? sendUnknown : 'Gmail 返回的响应无法读取，请稍后重试。');
+    throw new MailError('network', path === 'messages/send' ? sendUnknown : 'Gmail 返回的响应无法读取，请稍后重试。');
   }
 }
 
@@ -179,28 +185,24 @@ function header(part: GmailPart, name: string) {
   return part.headers?.find((value) => value.name.toLowerCase() === name)?.value ?? '';
 }
 
-function attachment(part: GmailPart): MailAttachment | undefined {
+function mimePart(part: GmailPart): MimePart<GmailPart> {
+  const contentType = part.mimeType.toLowerCase();
+  const type = parseHeaderValue(header(part, 'content-type'));
   const disposition = parseHeaderValue(header(part, 'content-disposition'));
-  const name = part.filename || disposition.params.filename;
-  const text = part.mimeType === 'text/plain' || part.mimeType === 'text/html';
-  if (!name && disposition.value.toLowerCase() !== 'attachment' && (text || part.mimeType.startsWith('multipart/'))) {
-    return undefined;
-  }
+  const name = part.filename || disposition.params.filename || type.params.name;
   return {
-    id: `part:${part.partId ?? ''}`,
-    name: name || '附件',
-    contentType: part.mimeType,
-    size: part.body?.size ?? null,
+    source: part,
+    file: {
+      id: `part:${part.partId ?? ''}`,
+      name: name || (contentType === 'message/rfc822' ? '邮件.eml' : '附件'),
+      contentType,
+      size: part.body?.size ?? null,
+    },
+    explicitAttachment: Boolean(name) || disposition.value.toLowerCase() === 'attachment',
+    contentId: header(part, 'content-id') || undefined,
+    relatedStart: type.params.start,
+    children: contentType.startsWith('multipart/') ? (part.parts ?? []).map(mimePart) : [],
   };
-}
-
-function* messageParts(part: GmailPart): Generator<{ part: GmailPart; file?: MailAttachment }> {
-  const file = attachment(part);
-  if (file || !part.parts?.length) {
-    yield { part, file };
-    return;
-  }
-  for (const child of part.parts) yield* messageParts(child);
 }
 
 async function partData(accessToken: string, messageId: string, part: GmailPart) {
@@ -374,6 +376,21 @@ export function createGmailAdapter(getAccessToken: () => Promise<string>): MailA
       await modify(await getAccessToken(), id, read ? { removeLabelIds: ['UNREAD'] } : { addLabelIds: ['UNREAD'] });
     },
 
+    async markInboxRead(ids, onBatch) {
+      const accessToken = await getAccessToken();
+      for (let offset = 0; offset < ids.length; offset += 1000) {
+        const batch = ids.slice(offset, offset + 1000);
+        let error: string | undefined;
+        try {
+          await gmailResponse(accessToken, 'messages/batchModify', { ids: batch, removeLabelIds: ['UNREAD'] });
+        } catch (failure) {
+          if (!(failure instanceof MailError) || (failure.code !== 'invalid' && failure.code !== 'missing')) throw failure;
+          error = failure.message;
+        }
+        onBatch(batch.map(id => error ? { id, error } : { id }));
+      }
+    },
+
     async archive(_folderId, id) {
       await modify(await getAccessToken(), id, { removeLabelIds: [inboxFolder.id] });
     },
@@ -394,41 +411,23 @@ export function createGmailAdapter(getAccessToken: () => Promise<string>): MailA
       const accessToken = await getAccessToken();
       const message = await gmailRequest<GmailMessage>(accessToken, `messages/${encodeURIComponent(id)}?format=full`);
       const parsed = await parseHeaders(message.payload);
-      const attachments: MailAttachment[] = [];
-      const images: InlineMailImage[] = [];
-      const text: string[] = [];
-      const html: string[] = [];
-      if (message.payload) {
-        for (const { part, file } of messageParts(message.payload)) {
-          if (file) {
-            attachments.push(file);
-            if (!formatHtml || !part.mimeType.startsWith('image/')) continue;
-            const contentId = header(part, 'content-id');
-            const size = part.body?.size;
-            if (!contentId || (part.body?.attachmentId && size === undefined)) continue;
-            images.push({
-              contentId, contentType: part.mimeType, size,
-              async load(maxBytes) {
-                const data = await partData(accessToken, id, part).catch((error: unknown) => {
-                  if (error instanceof MailError && error.code === 'missing') return '';
-                  throw error;
-                });
-                if (data.length <= Math.ceil(maxBytes / 3) * 4) return Buffer.from(data, 'base64url');
-              },
-            });
-          } else if (part.mimeType === 'text/plain' || part.mimeType === 'text/html') {
-            const body = decodeText(await partContent(accessToken, id, part), part);
-            (part.mimeType === 'text/html' ? html : text).push(body);
-          }
-        }
-      }
+      const parts = message.payload ? selectMimeParts(mimePart(message.payload)) : undefined;
+      const body = parts ? await readMimeBody(parts.body,
+        async part => decodeText(await partContent(accessToken, id, part), part),
+        async (part, maxBytes) => {
+          if (part.body?.attachmentId && part.body.size === undefined) return;
+          const data = await partData(accessToken, id, part).catch((error: unknown) => {
+            if (error instanceof MailError && error.code === 'missing') return '';
+            throw error;
+          });
+          if (data.length <= Math.ceil(maxBytes / 3) * 4) return Buffer.from(data, 'base64url');
+        }, formatHtml,
+      ) : { text: '' };
       const to = parsed.to ? [parsed.to].flat() : [];
       const cc = parsed.cc ? [parsed.cc].flat() : [];
-      const source = html.length ? html.join('\n') : undefined;
       return {
-        text: text.join('\n'),
-        html: source && formatHtml ? await formatHtml(source, images) : source,
-        attachments,
+        ...body,
+        attachments: parts?.attachments.map(({ file }) => file) ?? [],
         recipients: addresses([...to, ...cc].flatMap(({ value }) => value)),
         replyTo: addresses(parsed.replyTo?.value ?? []),
         messageId: parsed.messageId,
@@ -441,10 +440,9 @@ export function createGmailAdapter(getAccessToken: () => Promise<string>): MailA
       const accessToken = await getAccessToken();
       const message = await gmailRequest<GmailMessage>(accessToken, `messages/${encodeURIComponent(messageId)}?format=full`);
       if (message.payload) {
-        for (const { part, file } of messageParts(message.payload)) {
-          if (file?.id === attachmentId) {
-            return { name: file.name, content: await partContent(accessToken, messageId, part) };
-          }
+        const attachment = selectMimeParts(mimePart(message.payload)).attachments.find(({ file }) => file.id === attachmentId);
+        if (attachment) {
+          return { name: attachment.file.name, content: await partContent(accessToken, messageId, attachment.source) };
         }
       }
       throw new MailError('missing', 'Gmail 中找不到这个附件。');

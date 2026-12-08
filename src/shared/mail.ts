@@ -12,6 +12,15 @@ export const searchLimit = 100;
 
 export type MailTheme = 'light' | 'dark';
 export type MailReadingMode = 'html' | 'text';
+export type AccountGrouping = 'provider' | 'custom';
+
+export interface PaneWidths {
+  sidebarWidth: number;
+  listWidth: number;
+}
+
+export const defaultPaneWidths: PaneWidths = { sidebarWidth: 224, listWidth: 396 };
+export const minimumPaneWidths = { sidebarWidth: 176, listWidth: 280, readerWidth: 420 };
 
 export interface MailFolder {
   id: string;
@@ -72,6 +81,7 @@ export interface MailAccount {
   id: string;
   provider: ProviderId;
   name: string;
+  groupName?: string;
   email: string;
   status: 'ready' | 'offline' | 'reauthorize';
   lastSyncAt: string | null;
@@ -131,6 +141,16 @@ export interface MailSummary extends MessageHeader {
   accountId: string;
 }
 
+export interface InboxMessageRef {
+  accountId: string;
+  id: string;
+}
+
+export interface MarkInboxReadResult {
+  updated: InboxMessageRef[];
+  failed: (InboxMessageRef & { error: string; code?: MailErrorCode })[];
+}
+
 export interface MailAttachment {
   id: string;
   name: string;
@@ -184,7 +204,9 @@ export interface WorkspaceState {
   appVersion: string;
   theme: MailTheme;
   readingMode: MailReadingMode;
+  accountGrouping: AccountGrouping;
   closeToTray: boolean;
+  paneWidths: PaneWidths;
   credentialsAvailable: boolean;
   accounts: MailAccount[];
   oauthConfigured: Record<OAuthProviderId, boolean>;
@@ -202,7 +224,9 @@ export interface MailBridge {
   getWorkspace(): Promise<WorkspaceState>;
   setTheme(theme: MailTheme): Promise<MailResult<null>>;
   setReadingMode(mode: MailReadingMode): Promise<MailResult<null>>;
+  setAccountGrouping(mode: AccountGrouping): Promise<MailResult<null>>;
   setCloseToTray(enabled: boolean): Promise<MailResult<null>>;
+  setPaneWidths(widths: PaneWidths): Promise<MailResult<null>>;
   getUpdateState(): Promise<AppUpdateInfo>;
   onUpdateState(listener: (state: AppUpdateInfo) => void): () => void;
   checkForUpdates(): Promise<MailResult<null>>;
@@ -210,17 +234,21 @@ export interface MailBridge {
   installUpdate(): Promise<MailResult<null>>;
   addAccount(input: AddAccountInput): Promise<MailResult<MailAccount>>;
   renameAccount(accountId: string, name: string): Promise<MailResult<MailAccount>>;
+  setAccountGroup(accountId: string, groupName: string): Promise<MailResult<MailAccount>>;
   reauthorizeAccount(accountId: string, password?: string, smtpPassword?: string): Promise<MailResult<MailAccount>>;
   removeAccount(accountId: string): Promise<MailResult<null>>;
   setOAuthClient(input: OAuthClientInput): Promise<MailResult<null>>;
   getMessages(accountId: string | null, folderId?: string): Promise<MailResult<MailSummary[]>>;
+  getInboxUnread(): Promise<MailResult<Record<string, number | null>>>;
   syncAccount(accountId: string, folderId?: string): Promise<MailResult<MailAccount>>;
   getMailStorage(): Promise<MailResult<MailStorageStats>>;
   getMessage(accountId: string, messageId: string, folderId?: string): Promise<MailResult<MailDetail>>;
+  openMailLink(href: string): Promise<MailResult<null>>;
   saveAttachment(accountId: string, messageId: string, attachmentId: string, folderId?: string): Promise<MailResult<boolean>>;
   getFolders(accountId: string): Promise<MailResult<MailFolder[]>>;
   searchMail(input: MailSearchInput): Promise<MailResult<MailSearchResult>>;
   setRead(accountId: string, folderId: string, messageId: string, read: boolean): Promise<MailResult<null>>;
+  markInboxRead(refs: InboxMessageRef[]): Promise<MailResult<MarkInboxReadResult>>;
   archiveMail(accountId: string, folderId: string, messageId: string): Promise<MailResult<null>>;
   moveMail(accountId: string, folderId: string, messageId: string, targetFolderId: string): Promise<MailResult<null>>;
   pickAttachments(): Promise<MailResult<PickedAttachment[]>>;

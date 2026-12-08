@@ -1,6 +1,7 @@
 !include nsDialogs.nsh
 
 !ifndef BUILD_UNINSTALLER
+  !include "${PROJECT_DIR}\installer\klay-wizard.nsh"
   Var MailManagerDesktopShortcut
   Var MailManagerProtectedUpdateDir
   Var MailManagerProtectedUpdateAccount
@@ -15,6 +16,8 @@
     ; Let the template remove our shortcut and keep it during upgrades.
     !undef DO_NOT_CREATE_DESKTOP_SHORTCUT
   !else
+    !insertmacro MailManagerWizardFunctions
+
     Function MailManagerShortcutPage
       ${If} ${isUpdated}
         Abort
@@ -26,6 +29,7 @@
         Abort
       ${EndIf}
 
+      Push $0
       ${If} $LANGUAGE == ${LANG_SIMPCHINESE}
         !insertmacro MUI_HEADER_TEXT "附加任务" "选择是否在桌面添加 MailManager 快捷方式。"
         StrCpy $0 "创建桌面快捷方式"
@@ -38,6 +42,7 @@
       Pop $0
       ${NSD_SetState} $0 $MailManagerDesktopShortcut
       ${NSD_OnClick} $0 MailManagerShortcutChanged
+      Call MailManagerStylePage
       nsDialogs::Show
     FunctionEnd
 

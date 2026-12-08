@@ -5,13 +5,15 @@ import { MailDialog, mailError, mailRequest } from './mail-ui';
 
 export type MessageAction = 'read' | 'archive' | 'move';
 
-export function MessageActions({ message, folders, canMoveFrom, canArchive, folderError, retryFolders, onResult, onConnectionIssue }: {
+export function MessageActions({ message, folders, canMoveFrom, canArchive, folderError, retryFolders, disabled, onPendingChange, onResult, onConnectionIssue }: {
   message: MailSummary;
   folders: MailFolder[];
   canMoveFrom: boolean;
   canArchive: boolean;
   folderError?: string;
   retryFolders: () => void;
+  disabled: boolean;
+  onPendingChange: (change: 1 | -1) => void;
   onResult: (action: MessageAction, message: MailSummary, target?: MailFolder) => void;
   onConnectionIssue: (accountId: string, cause: unknown) => void;
 }) {
@@ -25,6 +27,7 @@ export function MessageActions({ message, folders, canMoveFrom, canArchive, fold
   const { accountId, folderId, id, unread } = message;
 
   async function perform(action: MessageAction) {
+    onPendingChange(1);
     setError('');
     setNotice('');
     setPending(action);
@@ -41,19 +44,20 @@ export function MessageActions({ message, folders, canMoveFrom, canArchive, fold
       setError(mailError(cause, '邮件操作失败，请重试。'));
     } finally {
       setPending(null);
+      onPendingChange(-1);
     }
   }
 
   return (
     <div className="reading-actions">
       <div className="reading-action-buttons" role="group" aria-label="邮件操作" aria-busy={pending !== null}>
-        <button type="button" className="quiet-button" disabled={pending !== null} onClick={() => void perform('read')}>
+        <button type="button" className="quiet-button" disabled={disabled || pending !== null} onClick={() => void perform('read')}>
           {unread ? <EnvelopeSimpleOpenIcon size={15} aria-hidden="true" /> : <EnvelopeSimpleIcon size={15} aria-hidden="true" />}
           {unread ? '标为已读' : '标为未读'}
         </button>
-        <button type="button" className="quiet-button" disabled={pending !== null || !canArchive}
+        <button type="button" className="quiet-button" disabled={disabled || pending !== null || !canArchive}
           onClick={() => void perform('archive')}><ArchiveBoxIcon size={15} aria-hidden="true" />归档</button>
-        <button type="button" className="quiet-button" disabled={pending !== null || !canMoveFrom || !destinations.length}
+        <button type="button" className="quiet-button" disabled={disabled || pending !== null || !canMoveFrom || !destinations.length}
           onClick={() => {
             setError('');
             setTargetId('');

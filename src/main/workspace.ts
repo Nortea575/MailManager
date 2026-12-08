@@ -3,10 +3,10 @@ import { mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLOutputValue } from 'node:sqlite';
-import { inboxFolder, inboxFolderId } from '../shared/mail';
+import { defaultPaneWidths, inboxFolder, inboxFolderId } from '../shared/mail';
 import type {
-  MailAccount, MailConnection, MailFolder, MailReadingMode, MailSummary, MailTheme, MessageHeader,
-  MailStorageStats, OAuthProviderId, ProviderId, WorkspaceState,
+  AccountGrouping, MailAccount, MailConnection, MailFolder, MailReadingMode, MailSummary, MailTheme, MessageHeader,
+  MailStorageStats, OAuthProviderId, PaneWidths, ProviderId, WorkspaceState,
 } from '../shared/mail';
 
 export interface StoredAccount extends MailAccount {
@@ -23,6 +23,7 @@ function accountFromRow(row: Record<string, SQLOutputValue>): StoredAccount {
     id: row.id as string,
     provider: row.provider as ProviderId,
     name: row.name as string,
+    groupName: (row.group_name as string | null) ?? undefined,
     email: row.email as string,
     status: row.status as MailAccount['status'],
     lastSyncAt: row.last_sync_at as string | null,
@@ -32,8 +33,8 @@ function accountFromRow(row: Record<string, SQLOutputValue>): StoredAccount {
   };
 }
 
-export function publicAccount({ id, provider, name, email, status, lastSyncAt, syncError }: StoredAccount): MailAccount {
-  return { id, provider, name, email, status, lastSyncAt, syncError };
+export function publicAccount({ id, provider, name, groupName, email, status, lastSyncAt, syncError }: StoredAccount): MailAccount {
+  return { id, provider, name, ...(groupName ? { groupName } : {}), email, status, lastSyncAt, syncError };
 }
 
 export class Workspace {
@@ -52,6 +53,12 @@ export class Workspace {
         enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
       ) STRICT;
 
+      CREATE TABLE IF NOT EXISTS pane_widths (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        sidebar_width INTEGER NOT NULL,
+        list_width INTEGER NOT NULL
+      ) STRICT;
+
       CREATE TABLE IF NOT EXISTS credentials (
         account_id TEXT PRIMARY KEY,
         ciphertext BLOB NOT NULL
@@ -61,6 +68,7 @@ export class Workspace {
         id TEXT PRIMARY KEY,
         provider TEXT NOT NULL,
         name TEXT NOT NULL,
+        group_name TEXT,
         email TEXT NOT NULL COLLATE NOCASE,
         identity TEXT,
         connection TEXT,
@@ -106,6 +114,10 @@ export class Workspace {
       DELETE FROM preferences WHERE key = 'previewEnabled';
     `);
 
+    if (!this.database.prepare("SELECT 1 FROM pragma_table_info('accounts') WHERE name = 'group_name'").get()) {
+      this.database.exec('ALTER TABLE accounts ADD COLUMN group_name TEXT');
+    }
+
     if (this.database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'inbox'").get()) {
       this.transaction(() => {
         this.database.prepare(`
@@ -124,11 +136,14 @@ export class Workspace {
   async getState(): Promise<WorkspaceState> {
     const credentialsAvailable = await this.credentialsAvailable();
     const configured = this.database.prepare('SELECT 1 FROM credentials WHERE account_id = ?');
+    const widths = this.database.prepare('SELECT sidebar_width, list_width FROM pane_widths WHERE id = 1').get();
     return {
       appVersion: app.getVersion(),
       theme: this.getTheme(),
       readingMode: this.getPreference('plainTextReading') ? 'text' : 'html',
+      accountGrouping: this.getPreference('customAccountGrouping') ? 'custom' : 'provider',
       closeToTray: this.getCloseToTray(),
+      paneWidths: widths ? { sidebarWidth: widths.sidebar_width as number, listWidth: widths.list_width as number } : defaultPaneWidths,
       credentialsAvailable,
       accounts: this.getAccounts().map(publicAccount),
       oauthConfigured: {
@@ -150,12 +165,23 @@ export class Workspace {
     this.setPreference('plainTextReading', mode === 'text');
   }
 
+  setAccountGrouping(mode: AccountGrouping): void {
+    this.setPreference('customAccountGrouping', mode === 'custom');
+  }
+
   getCloseToTray(): boolean {
     return this.getPreference('closeToTray');
   }
 
   setCloseToTray(enabled: boolean): void {
     this.setPreference('closeToTray', enabled);
+  }
+
+  setPaneWidths({ sidebarWidth, listWidth }: PaneWidths): void {
+    this.database.prepare(`
+      INSERT INTO pane_widths (id, sidebar_width, list_width) VALUES (1, ?, ?)
+      ON CONFLICT (id) DO UPDATE SET sidebar_width = excluded.sidebar_width, list_width = excluded.list_width
+    `).run(sidebarWidth, listWidth);
   }
 
   getAccounts(): StoredAccount[] {
@@ -188,6 +214,10 @@ export class Workspace {
 
   renameAccount(id: string, name: string): void {
     this.database.prepare('UPDATE accounts SET name = ? WHERE id = ?').run(name, id);
+  }
+
+  setAccountGroup(id: string, groupName: string): void {
+    this.database.prepare('UPDATE accounts SET group_name = ? WHERE id = ?').run(groupName || null, id);
   }
 
   async updateAuthorization(id: string, credential: string): Promise<void> {
@@ -342,6 +372,18 @@ export class Workspace {
     }));
   }
 
+  getInboxUnread(): Record<string, number | null> {
+    const rows = this.database.prepare(`
+      SELECT a.id, CASE WHEN f.last_sync_at IS NULL AND COUNT(h.id) = 0 THEN NULL
+        ELSE COUNT(*) FILTER (WHERE json_extract(h.header, '$.unread') = 1) END AS unread
+      FROM accounts a
+      LEFT JOIN mail_folders f ON f.account_id = a.id AND f.id = ?
+      LEFT JOIN mail_headers h ON h.account_id = a.id AND h.folder_id = ?
+      GROUP BY a.id
+    `).all(inboxFolderId, inboxFolderId);
+    return Object.fromEntries(rows.map(({ id, unread }) => [id as string, unread as number | null]));
+  }
+
   getMessage(id: string, folderId: string, messageId: string): MailSummary | undefined {
     const row = this.database.prepare(
       'SELECT header FROM mail_headers WHERE account_id = ? AND folder_id = ? AND id = ?',
@@ -349,18 +391,19 @@ export class Workspace {
     return row && { ...JSON.parse(row.header as string) as MessageHeader, accountId: id };
   }
 
-  setCachedRead(id: string, folderId: string | null, messageId: string, read: boolean): void {
+  setCachedRead(id: string, folderId: string | null, messageIds: ReadonlySet<string>, read: boolean): void {
     const unread = read ? 'false' : 'true';
+    const ids = JSON.stringify([...messageIds]);
     if (folderId === null) {
       this.database.prepare(`
         UPDATE mail_headers SET header = json_set(header, '$.unread', json(?))
-        WHERE account_id = ? AND id = ?
-      `).run(unread, id, messageId);
+        WHERE account_id = ? AND id IN (SELECT value FROM json_each(?))
+      `).run(unread, id, ids);
     } else {
       this.database.prepare(`
         UPDATE mail_headers SET header = json_set(header, '$.unread', json(?))
-        WHERE account_id = ? AND folder_id = ? AND id = ?
-      `).run(unread, id, folderId, messageId);
+        WHERE account_id = ? AND folder_id = ? AND id IN (SELECT value FROM json_each(?))
+      `).run(unread, id, folderId, ids);
     }
   }
 

@@ -1,5 +1,6 @@
-import { ipcMain } from 'electron';
+import { ipcMain, shell } from 'electron';
 import type { IpcMainInvokeEvent } from 'electron';
+import { isWebMailLink } from '../shared/mail-link';
 import type { MailResult, MailTheme } from '../shared/mail';
 import { MailError } from './adapter';
 import { DotClient } from './dot';
@@ -7,7 +8,9 @@ import { DotRemote } from './dot-remote';
 import type { MailClient } from './mail-client';
 import type { AppUpdates } from './updates';
 import type { Workspace } from './workspace';
-import { accountName, addAccountInput, field, folderField, oauthClientInput, searchMailInput, sendMailInput } from './validation';
+import {
+  accountName, addAccountInput, field, folderField, inboxMessageRefs, oauthClientInput, paneWidthsInput, searchMailInput, sendMailInput,
+} from './validation';
 
 export function registerIpc(
   workspace: Workspace,
@@ -38,6 +41,11 @@ export function registerIpc(
 
   on('mail:add-account', (input) => client.addAccount(addAccountInput(input)));
   on('mail:rename-account', (id, name) => client.renameAccount(account(id), accountName(name)));
+  on('mail:set-account-group', (id, value) => {
+    const groupName = field(value, '分组名称', 100, true).trim();
+    if (/[\r\n\x00]/.test(groupName)) throw new MailError('invalid', '分组名称应为一行文字。');
+    return client.setAccountGroup(account(id), groupName);
+  });
   on('mail:reauthorize-account', (id, password, smtpPassword) => client.reauthorizeAccount(
     account(id),
     password === undefined ? undefined : field(password, '客户端授权码或密码', 4096, true),
@@ -70,9 +78,18 @@ export function registerIpc(
     workspace.setReadingMode(mode);
     return null;
   });
+  on('workspace:set-account-grouping', (mode) => {
+    if (mode !== 'provider' && mode !== 'custom') throw new MailError('invalid', '请选择账号分组方式。');
+    workspace.setAccountGrouping(mode);
+    return null;
+  });
   on('workspace:set-close-to-tray', (enabled) => {
     if (typeof enabled !== 'boolean') throw new MailError('invalid', '请选择是否关闭到托盘。');
     workspace.setCloseToTray(enabled);
+    return null;
+  });
+  on('workspace:set-pane-widths', (widths) => {
+    workspace.setPaneWidths(paneWidthsInput(widths));
     return null;
   });
   ipcMain.handle('workspace:get-update-state', (event) => {
@@ -84,9 +101,19 @@ export function registerIpc(
   on('workspace:install-update', () => updates.install());
   on('mail:folders', (id) => client.getFolders(account(id)));
   on('mail:list', (id, folderId) => client.getMessages(id === null ? null : account(id), optionalFolder(folderId)));
+  on('mail:inbox-unread', () => workspace.getInboxUnread());
   on('mail:sync', (id, folderId) => client.syncAccount(account(id), optionalFolder(folderId)));
   on('mail:storage', () => client.getMailStorage());
   on('mail:read', (id, messageId, folderId) => client.getMessage(account(id), message(messageId), optionalFolder(folderId)));
+  on('mail:open-link', async (href) => {
+    if (!isWebMailLink(href)) throw new MailError('invalid', '邮件链接地址无效。');
+    try {
+      await shell.openExternal(href);
+    } catch {
+      throw new MailError('storage', '无法在默认浏览器中打开链接，请重试。');
+    }
+    return null;
+  });
   on('mail:save-attachment', (id, messageId, attachmentId, folderId) => client.saveAttachment(
     account(id), message(messageId), attachment(attachmentId), optionalFolder(folderId),
   ));
@@ -95,6 +122,7 @@ export function registerIpc(
     if (typeof read !== 'boolean') throw new MailError('invalid', '请检查邮件的已读状态。');
     return client.setRead(account(id), folderField(folderId), message(messageId), read);
   });
+  on('mail:mark-inbox-read', (refs) => client.markInboxRead(inboxMessageRefs(refs)));
   on('mail:archive', (id, folderId, messageId) => client.archiveMail(account(id), folderField(folderId), message(messageId)));
   on('mail:move', (id, folderId, messageId, target) => client.moveMail(
     account(id), folderField(folderId), message(messageId), folderField(target),

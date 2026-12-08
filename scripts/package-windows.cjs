@@ -15,6 +15,17 @@ if (!uninstall.test(source)) throw new Error('The NSIS upgrade template no longe
 cpSync(nsis.nsisTemplatesDir, templates, { recursive: true });
 writeFileSync(join(templates, installSection), source.replace(uninstall, (step) =>
   '${If} $MailManagerProtectedUpdateDir == ""\n' + step + '\n${EndIf}'));
+
+const wizard = join(templates, 'assistedInstaller.nsh');
+const wizardStyles = {
+  PAGE_INSTALL_MODE: 'MailManagerStyleInstallMode',
+  MUI_PAGE_DIRECTORY: 'MailManagerStyleCurrentPage',
+  MUI_PAGE_INSTFILES: 'MailManagerStyleCurrentPage',
+  MUI_PAGE_FINISH: 'MailManagerStyleFinishPage',
+};
+const wizardPages = /^( +)!insertmacro (PAGE_INSTALL_MODE|MUI_PAGE_DIRECTORY|MUI_PAGE_INSTFILES|MUI_PAGE_FINISH)\r?$/gmu;
+writeFileSync(wizard, readFileSync(wizard, 'utf8').replace(wizardPages, (step, indent, page) =>
+  `${indent}!ifndef BUILD_UNINSTALLER\n${indent}  !define MUI_PAGE_CUSTOMFUNCTION_SHOW ${wizardStyles[page]}\n${indent}!endif\n${step}`));
 nsis.nsisTemplatesDir = templates;
 
 build({

@@ -1,6 +1,7 @@
 import { DownloadSimpleIcon, FileTextIcon, PaperclipIcon } from '@phosphor-icons/react';
 import { useEffect, useRef, useState } from 'react';
-import type { RefObject } from 'react';
+import type { ReactNode, RefObject } from 'react';
+import { isMailAnchor, isWebMailLink } from '../shared/mail-link';
 import type { MailAttachment, MailDetail, MailReadingMode } from '../shared/mail';
 import { fileSize, mailError, mailRequest } from './mail-ui';
 
@@ -21,32 +22,94 @@ a{color:#465600}
 pre{white-space:pre-wrap}
 </style></head><body>`;
 
-function FormattedMessage({ html }: { html: string }) {
-  const observer = useRef<ResizeObserver | null>(null);
+function FormattedMessage({ html, onOpenLink }: { html: string; onOpenLink: (href: string) => void }) {
+  const detach = useRef<() => void>(undefined);
 
-  useEffect(() => () => observer.current?.disconnect(), []);
+  useEffect(() => () => detach.current?.(), []);
 
   return <iframe className="html-message" title="邮件正文" sandbox="allow-same-origin" referrerPolicy="no-referrer"
     srcDoc={emailDocument + html + '</body></html>'} onLoad={({ currentTarget: frame }) => {
-      observer.current?.disconnect();
-      const body = frame.contentDocument?.body;
-      if (!body) return;
-      observer.current = new ResizeObserver(() => {
+      detach.current?.();
+      const document = frame.contentDocument;
+      if (!document?.body) return;
+      const { body } = document;
+      const observer = new ResizeObserver(() => {
         const marginBottom = Number.parseFloat(getComputedStyle(body).marginBottom);
         frame.style.height = `${Math.ceil(body.getBoundingClientRect().bottom + marginBottom)}px`;
       });
-      observer.current.observe(body, { box: 'border-box' });
+      observer.observe(body, { box: 'border-box' });
+      const activateLink = (event: MouseEvent) => {
+        const target = event.target as Node;
+        const element = target.nodeType === Node.ELEMENT_NODE ? target as Element : target.parentElement;
+        const href = element?.closest('a[href]')?.getAttribute('href');
+        if (href == null) return;
+        event.preventDefault();
+        if (!event.isTrusted) return;
+        if (!isMailAnchor(href)) {
+          onOpenLink(href);
+          return;
+        }
+        let name = href.slice(1);
+        try {
+          name = decodeURIComponent(name);
+        } catch (error) {
+          if (!(error instanceof URIError)) throw error;
+        }
+        const anchor = name ? document.getElementById(name)
+          ?? Array.from(document.getElementsByName(name)).find(element => element.tagName === 'A') : body;
+        anchor?.scrollIntoView();
+      };
+      document.addEventListener('click', activateLink, true);
+      detach.current = () => {
+        observer.disconnect();
+        document.removeEventListener('click', activateLink, true);
+      };
     }} />;
+}
+
+const plainUrl = /\bhttps?:\/\/[^\s\u0000-\u001f\u007f<>"“”‘’。；，、！？（）【】「」『』]+/giu;
+const closingPunctuation: Record<string, string> = { '(': ')', '[': ']', '{': '}', "'": "'" };
+
+function PlainMessage({ text, onOpenLink }: { text: string; onOpenLink: (href: string) => void }) {
+  const parts: ReactNode[] = [];
+  let end = 0;
+  for (const { 0: candidate, index } of text.matchAll(plainUrl)) {
+    const withoutPunctuation = candidate.replace(/[.,;!:]+$/u, '');
+    const closing = closingPunctuation[text[index - 1]];
+    const href = closing && withoutPunctuation.endsWith(closing) ? withoutPunctuation.slice(0, -1)
+      : /[?#]/u.test(candidate) ? candidate : withoutPunctuation;
+    if (!isWebMailLink(href)) continue;
+    parts.push(text.slice(end, index), <a key={index} href={href} style={{ color: 'var(--accent)' }}
+      onClick={(event) => {
+        event.preventDefault();
+        if (event.nativeEvent.isTrusted) onOpenLink(href);
+      }}>{href}</a>);
+    end = index + href.length;
+  }
+  return <p className="message-body plain-message">{parts}{text.slice(end)}</p>;
 }
 
 function MessageBody({ html, text, readingMode }: Pick<MailDetail, 'html' | 'text'> & { readingMode: MailReadingMode }) {
   const [formatted, setFormatted] = useState(readingMode === 'html');
+  const [linkError, setLinkError] = useState('');
+
+  async function openLink(href: string) {
+    if (!isWebMailLink(href)) return;
+    setLinkError('');
+    try {
+      await mailRequest(window.mailManager.openMailLink(href));
+    } catch (cause) {
+      setLinkError(mailError(cause, '无法在默认浏览器中打开链接，请重试。'));
+    }
+  }
 
   return <>
+    {linkError && <p className="form-error" role="alert" style={{ position: 'sticky', top: 0, zIndex: 1,
+      padding: '4px 0', backgroundColor: 'var(--ground)' }}>{linkError}</p>}
     {html && text && <button type="button" className="quiet-button body-display"
       onClick={() => setFormatted(!formatted)}>{formatted ? '查看纯文本' : '查看格式化正文'}</button>}
-    {html && (formatted || !text) ? <FormattedMessage html={html} />
-      : text ? <p className="message-body plain-message">{text}</p>
+    {html && (formatted || !text) ? <FormattedMessage html={html} onOpenLink={openLink} />
+      : text ? <PlainMessage text={text} onOpenLink={openLink} />
       : <p className="message-body">此邮件没有正文。</p>}
   </>;
 }

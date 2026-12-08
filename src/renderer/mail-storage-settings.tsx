@@ -8,11 +8,15 @@ const mailSizeLabel = {
   indexed: '已同步邮件大小（估算）',
   unknown: '邮箱空间用量',
 };
+const percentage = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 });
 
 export function MailStorageSettings({ onBack }: { onBack: () => void }) {
   const [storage, setStorage] = useState<MailStorageStats>();
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
+  const [scope, setScope] = useState<'local' | 'mailbox'>('local');
+  const local = scope === 'local';
+  const totalIndexBytes = storage?.accounts.reduce((sum, account) => sum + account.localIndexBytes, 0) ?? 0;
 
   useEffect(() => {
     let active = true;
@@ -49,26 +53,35 @@ export function MailStorageSettings({ onBack }: { onBack: () => void }) {
           {storage.accounts.length > 0 ? (
             <section aria-labelledby="account-storage-list">
               <h3 className="preferences-label" id="account-storage-list">各邮箱账号</h3>
+              <div className="read-filter" role="group" aria-label="占用范围">
+                <button type="button" aria-pressed={local} onClick={() => setScope('local')}>本机索引</button>
+                <button type="button" aria-pressed={!local} onClick={() => setScope('mailbox')}>邮箱用量</button>
+              </div>
+              <p className="form-hint">{local ? '占比以全部账号的本机索引为基准。' : '进度条以邮箱服务商提供的配额为基准。'}</p>
               <ul className="storage-accounts">
-                {storage.accounts.map(({ accountId, name, email, indexedMessages, localIndexBytes, mailBytes, mailLimitBytes, source }) => (
-                  <li key={accountId}>
-                    <h4>{name}</h4>
-                    <p className="form-hint">{email}</p>
-                    <dl className="storage-breakdown">
-                      <div className="storage-metric">
-                        <dt>本机索引（估算）</dt>
-                        <dd>{indexedMessages.toLocaleString('zh-CN')} 条 · {fileSize(localIndexBytes)}</dd>
+                {storage.accounts.map(({ accountId, name, email, indexedMessages, localIndexBytes, mailBytes, mailLimitBytes, source }) => {
+                  const used = local ? localIndexBytes : mailBytes;
+                  const limit = local ? totalIndexBytes : source === 'quota' ? mailLimitBytes : null;
+                  const value = used === null ? '未知' : fileSize(used);
+                  const ratio = used !== null && limit !== null && limit > 0 ? percentage.format(used / limit) : null;
+                  const detail = local ? `${indexedMessages.toLocaleString('zh-CN')} 封已索引`
+                    : source === 'quota' && limit === null ? '服务商用量' : mailSizeLabel[source];
+
+                  return <li key={accountId}>
+                    <div className="storage-metric">
+                      <h4>{name}</h4>
+                      <strong>{value}{!local && limit !== null && ` / ${fileSize(limit)}`}</strong>
+                    </div>
+                    <div className="storage-metric storage-account-meta"><span>{email}</span><span>{detail}</span></div>
+                    {ratio !== null && used !== null && limit !== null && (
+                      <div className="storage-meter">
+                        <progress aria-label={`${name} ${local ? '本机索引占比' : '邮箱配额用量'}`}
+                          aria-valuetext={ratio} max={limit} value={Math.min(used, limit)} />
+                        <span aria-hidden="true">{ratio}</span>
                       </div>
-                      <div className="storage-metric">
-                        <dt>{source === 'quota' && mailLimitBytes === null ? '服务商用量' : mailSizeLabel[source]}</dt>
-                        <dd>{mailBytes === null ? '未知' : fileSize(mailBytes)}
-                          {source === 'quota' && mailLimitBytes !== null && ` / ${fileSize(mailLimitBytes)}`}
-                        </dd>
-                      </div>
-                    </dl>
-                    {source === 'indexed' && <p className="form-hint">估算仅涵盖已有大小记录的同步邮件。</p>}
-                  </li>
-                ))}
+                    )}
+                  </li>;
+                })}
               </ul>
             </section>
           ) : <p className="form-hint">尚未添加邮箱账号。</p>}

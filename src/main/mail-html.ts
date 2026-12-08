@@ -1,5 +1,6 @@
 import { parse, type Container } from 'postcss';
 import sanitizeHtml from 'sanitize-html';
+import { isMailAnchor, isWebMailLink } from '../shared/mail-link';
 import type { FormatMailHtml } from './adapter';
 
 const imageLimit = 2 * 1024 * 1024;
@@ -15,6 +16,7 @@ const tags = [
 ];
 const attributes: sanitizeHtml.IOptions['allowedAttributes'] = {
   '*': ['style', 'id', 'class', 'align', 'dir', 'lang', 'title'],
+  a: ['href', 'name'],
   table: ['width', 'height', 'bgcolor', 'border', 'cellpadding', 'cellspacing'],
   thead: ['valign'], tbody: ['valign'], tfoot: ['valign'], colgroup: ['span', 'width'],
   col: ['span', 'width'], tr: ['bgcolor', 'valign'],
@@ -145,6 +147,7 @@ export const formatMailHtml: FormatMailHtml = async (html, images) => {
   const referenced = new Set<string>();
   const baseOptions: sanitizeHtml.IOptions = {
     allowedAttributes: attributes,
+    allowedSchemes: [],
     allowProtocolRelative: false,
     nonTextTags: discardedTags,
     nestingLimit: 80,
@@ -153,9 +156,14 @@ export const formatMailHtml: FormatMailHtml = async (html, images) => {
   const fragment = sanitizeHtml(html, {
     ...baseOptions,
     allowedTags: [...tags, 'style'],
-    allowedSchemes: ['cid', 'data'],
+    allowedSchemesByTag: { a: ['http', 'https'], img: ['cid', 'data'] },
     allowVulnerableTags: true,
     transformTags: {
+      a: (tagName, attribs) => {
+        const { href } = attribs;
+        if (href === undefined || (!isMailAnchor(href) && !isWebMailLink(href))) delete attribs.href;
+        return { tagName, attribs };
+      },
       body: (tagName, attribs) => {
         const { bgcolor, style, ...rest } = attribs;
         const background = bgcolor && /^[a-z0-9#]+$/iu.test(bgcolor) ? 'background-color:' + bgcolor + ';' : '';
@@ -215,7 +223,7 @@ export const formatMailHtml: FormatMailHtml = async (html, images) => {
   const formatted = sanitizeHtml(fragment, {
     ...baseOptions,
     allowedTags: tags,
-    allowedSchemes: ['data'],
+    allowedSchemesByTag: { a: ['http', 'https'], img: ['data'] },
     transformTags: {
       img: (tagName, attribs) => {
         const source = attribs.src ?? '';

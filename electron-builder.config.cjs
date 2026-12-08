@@ -17,6 +17,9 @@ module.exports = {
   },
   "nsis": {
     "include": "installer/desktop-shortcut.nsh",
+    "installerIcon": "public/tray.ico",
+    "installerHeader": "installer/klay-header.bmp",
+    "installerSidebar": "installer/klay-sidebar.bmp",
     "oneClick": false,
     "perMachine": false,
     "allowElevation": true,

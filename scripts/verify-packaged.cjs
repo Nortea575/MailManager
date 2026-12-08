@@ -5,7 +5,7 @@ const { dirname, join, resolve } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { simpleParser } = require('mailparser');
 const { _electron: electron } = require('playwright');
-const { startMailFixture, historySubject, historySender } = require('./verify-imap.cjs');
+const { startMailFixture, historySubject, historySender, styledWebAddress } = require('./verify-imap.cjs');
 
 const executablePath = resolve(process.argv[2] ?? 'out/MailManager-win32-x64/MailManager.exe');
 const firstName = '收件测试';
@@ -51,6 +51,16 @@ function button(locator, name) {
 
 function accountDialog(page, name) {
   return page.getByRole('dialog', { name, exact: true });
+}
+
+function openedMailLinks(app, count) {
+  return app.evaluate(async (_electron, expected) => {
+    const deadline = Date.now() + 5000;
+    while (globalThis.mailManagerTestLinks.length < expected && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    return globalThis.mailManagerTestLinks;
+  }, count);
 }
 
 async function addByUi(page, name, fixture) {
@@ -108,26 +118,60 @@ async function verify() {
   const accountFixtures = [];
   try {
     const first = await startMailFixture({ username: 'first@example.test', subject: '第一账号收件测试',
-      styledReading: true, olderMessages: 305 });
+      styledReading: true, olderMessages: 305, olderUnreadMessages: 205 });
     accountFixtures.push(first);
-    const second = await startMailFixture({ username: 'second@example.test', subject: '第二账号收件测试', smtpSecurity: 'tls' });
+    const second = await startMailFixture({ username: 'second@example.test', subject: '第二账号收件测试', smtpSecurity: 'tls', quota: [256, 1024] });
     accountFixtures.push(second);
     const ca = await Promise.all(accountFixtures.map(({ caPath }) => readFile(caPath)));
     await writeFile(caFile, Buffer.concat(ca));
     await writeFile(outgoing, '用于本机验证的附件');
     let firstId;
     let secondId;
+    let paneWidths;
 
     await withApp(profile, caFile, async (page, app) => {
+      await app.evaluate(({ shell }) => {
+        globalThis.mailManagerTestLinks = [];
+        shell.openExternal = async (url) => { globalThis.mailManagerTestLinks.push(url); };
+      });
       await button(page, '添加账号').first().waitFor();
       await page.getByText('连接你的第一个邮箱', { exact: true }).waitFor();
       assert.equal(await page.getByRole('switch', { name: '示例数据' }).count(), 0);
       assert.equal(await page.evaluate(() => 'setPreviewEnabled' in window.mailManager), false);
       const initial = await page.evaluate(() => window.mailManager.getWorkspace());
       const appVersion = await app.evaluate(({ app }) => app.getVersion());
-      assert.deepEqual(initial, { appVersion, theme: 'dark', readingMode: 'html', closeToTray: false,
-        credentialsAvailable: true, accounts: [], oauthConfigured: { gmail: false, outlook: false } });
+      assert.deepEqual(initial, { appVersion, theme: 'dark', readingMode: 'html', closeToTray: false, accountGrouping: 'provider',
+        paneWidths: { sidebarWidth: 224, listWidth: 396 }, credentialsAvailable: true, accounts: [], oauthConfigured: { gmail: false, outlook: false } });
       await chooseTheme(page, app, 'light');
+      const sidebarSplitter = page.getByRole('separator', { name: '调整邮箱导航宽度', exact: true });
+      const listSplitter = page.getByRole('separator', { name: '调整邮件列表宽度', exact: true });
+      await sidebarSplitter.waitFor();
+      const handle = await sidebarSplitter.boundingBox();
+      const x = handle.x + handle.width / 2;
+      const y = handle.y + handle.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 40, y, { steps: 5 });
+      assert.equal(await sidebarSplitter.getAttribute('aria-valuenow'), '264');
+      assert.deepEqual((await page.evaluate(() => window.mailManager.getWorkspace())).paneWidths, initial.paneWidths);
+      await page.mouse.up();
+      const availableListSplitter = listSplitter.and(page.locator(':not([aria-disabled="true"])'));
+      await availableListSplitter.press('ArrowRight');
+      await page.waitForFunction(async () => {
+        const { sidebarWidth, listWidth } = (await window.mailManager.getWorkspace()).paneWidths;
+        return sidebarWidth === 264 && listWidth === 412;
+      });
+      await availableListSplitter.dblclick();
+      await page.waitForFunction(async () => (await window.mailManager.getWorkspace()).paneWidths.listWidth === 396);
+      await availableListSplitter.press('ArrowRight');
+      await page.waitForFunction(async () => (await window.mailManager.getWorkspace()).paneWidths.listWidth === 412);
+      paneWidths = (await page.evaluate(() => window.mailManager.getWorkspace())).paneWidths;
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 820));
+      await sidebarSplitter.waitFor({ state: 'hidden' });
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1360, 860));
+      await sidebarSplitter.waitFor({ state: 'visible' });
+      assert.equal(await sidebarSplitter.getAttribute('aria-valuenow'), '264');
+      assert.equal(await listSplitter.getAttribute('aria-valuenow'), '412');
       if (process.env.MAILMANAGER_CAPTURE_DIR) {
         await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '空工作台.png') });
       }
@@ -150,10 +194,10 @@ async function verify() {
       await button(accountDialog(page, '设置'), '查看占用空间').click();
       const space = accountDialog(page, '邮件占用空间');
       await space.getByText(firstName, { exact: true }).waitFor();
+      assert.equal(await space.getByRole('progressbar', { name: `${firstName} 本机索引占比` }).getAttribute('aria-valuetext'), '100%');
+      await button(space, '邮箱用量').click();
       await space.getByText('已同步邮件大小（估算）', { exact: true }).waitFor();
-      if (process.env.MAILMANAGER_CAPTURE_DIR) {
-        await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '邮件占用空间.png'), scale: 'css' });
-      }
+      assert.equal(await space.getByRole('progressbar').count(), 0);
       await button(space, '关闭窗口').click();
       await button(page, first.messages[0].subject).click();
       await page.getByRole('heading', { name: first.messages[0].subject }).waitFor();
@@ -167,6 +211,12 @@ async function verify() {
         return { local: element.src.startsWith('data:image/gif;'), width: element.naturalWidth };
       });
       assert.deepEqual(image, { local: true, width: 1 });
+      const textLink = reader.getByRole('link', { name: '打开邮件网页', exact: true });
+      assert.equal(await textLink.getAttribute('href'), styledWebAddress);
+      await textLink.press('Enter');
+      assert.deepEqual(await openedMailLinks(app, 1), [styledWebAddress]);
+      await reader.getByRole('img', { name: '邮件内嵌图片' }).click();
+      assert.deepEqual(await openedMailLinks(app, 2), [styledWebAddress, styledWebAddress]);
       await page.waitForFunction(() => {
         const frame = document.querySelector('iframe[title="邮件正文"]');
         const reader = document.querySelector('.reading-scroll');
@@ -174,16 +224,22 @@ async function verify() {
         return documentScroll && reader && frame.clientHeight > reader.clientHeight &&
           documentScroll.scrollHeight <= frame.clientHeight + 1;
       });
-      await reader.getByText('长邮件正文结束', { exact: true }).scrollIntoViewIfNeeded();
-      assert.ok(await page.locator('.reading-scroll').evaluate((element) => element.scrollTop) > 0);
+      await reader.getByRole('link', { name: '前往正文末尾', exact: true }).click();
+      await page.waitForFunction(() => document.querySelector('.reading-scroll').scrollTop > 0);
       assert.equal(await htmlText.evaluate((element) => element.ownerDocument.scrollingElement.scrollTop), 0);
+      assert.deepEqual(await openedMailLinks(app, 2), [styledWebAddress, styledWebAddress]);
       assert.equal(await page.locator('.account-row').filter({ hasText: firstName }).locator('.connection-dot').count(), 0);
       if (process.env.MAILMANAGER_CAPTURE_DIR) {
         await htmlText.scrollIntoViewIfNeeded();
         await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '格式化邮件.png'), scale: 'css' });
       }
       await button(page, '查看纯文本').click();
-      await page.getByText('café', { exact: true }).waitFor();
+      await page.locator('.plain-message').filter({ hasText: 'café' }).waitFor();
+      await page.getByRole('link', { name: styledWebAddress, exact: true }).click();
+      assert.deepEqual(await openedMailLinks(app, 3), [styledWebAddress, styledWebAddress, styledWebAddress]);
+      const rejectedLink = await page.evaluate(() => window.mailManager.openMailLink('about:blank'));
+      assert.deepEqual([rejectedLink.ok, rejectedLink.code], [false, 'invalid']);
+      assert.deepEqual(await openedMailLinks(app, 3), [styledWebAddress, styledWebAddress, styledWebAddress]);
       if (process.env.MAILMANAGER_CAPTURE_DIR) {
         await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '白昼工作台.png'), scale: 'css' });
       }
@@ -246,6 +302,18 @@ async function verify() {
       firstId = liveAccounts.find((account) => account.name === firstName).id;
       secondId = liveAccounts.find((account) => account.name === secondName).id;
       assert.notEqual(firstId, secondId);
+      await button(page, '设置').click();
+      await button(accountDialog(page, '设置'), '查看占用空间').click();
+      await space.getByRole('progressbar', { name: `${secondName} 本机索引占比` }).waitFor();
+      await button(space, '邮箱用量').click();
+      const quotaBar = space.getByRole('progressbar', { name: `${secondName} 邮箱配额用量` });
+      assert.equal(await quotaBar.getAttribute('aria-valuetext'), '25%');
+      assert.equal(await quotaBar.getAttribute('max'), String(1024 * 1024));
+      assert.equal(await quotaBar.getAttribute('value'), String(256 * 1024));
+      if (process.env.MAILMANAGER_CAPTURE_DIR) {
+        await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '邮件占用空间.png'), scale: 'css' });
+      }
+      await button(space, '关闭窗口').click();
 
       await button(page, '写邮件').click();
       const compose = accountDialog(page, '写邮件');
@@ -290,6 +358,49 @@ async function verify() {
       const account = (await page.evaluate(() => window.mailManager.getWorkspace())).accounts.find(({ id }) => id === firstId);
       assert.equal(account.name, renamed);
       assert.equal(account.status, 'ready');
+
+      const rail = page.getByRole('navigation', { name: '邮件视图' });
+      const grouping = rail.getByLabel('账号分组方式', { exact: true });
+      assert.equal(await grouping.inputValue(), 'provider');
+      await rail.locator('button[aria-expanded]').filter({ hasText: '其他邮箱' }).waitFor();
+      await manage(page, renamed);
+      await button(page.getByRole('dialog'), '编辑分组').click();
+      await page.getByRole('dialog').getByLabel('分组名称', { exact: true }).fill('工作邮箱');
+      await button(page.getByRole('dialog'), '保存分组').click();
+      await page.waitForFunction(async (id) => (await window.mailManager.getWorkspace()).accounts
+        .find((item) => item.id === id)?.groupName === '工作邮箱', firstId);
+      await button(page.getByRole('dialog'), '关闭窗口').click();
+      await grouping.selectOption('custom');
+      const customGroup = rail.locator('button[aria-expanded]').filter({ hasText: '工作邮箱' });
+      const firstRow = rail.locator('.account-row').filter({ hasText: renamed });
+      const secondRow = rail.locator('.account-row').filter({ hasText: secondName });
+      await customGroup.click();
+      await firstRow.waitFor({ state: 'hidden' });
+      await customGroup.click();
+      await firstRow.locator('.account-unread').filter({ hasText: /^207$/u }).waitFor();
+      await secondRow.locator('.account-unread').filter({ hasText: /^2$/u }).waitFor();
+
+      await button(rail, '全部未读').click();
+      const list = page.locator('.mail-list');
+      await button(list, '选择邮件').click();
+      await list.getByText('全选当前筛选结果', { exact: true }).click();
+      await list.locator('.batch-selected-count').filter({ hasText: /^已选 209 封$/u }).waitFor();
+      if (process.env.MAILMANAGER_CAPTURE_DIR) {
+        await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '全部未读.png'), scale: 'css' });
+      }
+      first.state.rejectStore = true;
+      await button(list, '批量标为已读').click();
+      await list.locator('.batch-result').filter({ hasText: /已将 2 封邮件标为已读.*207 封标记失败/u }).waitFor();
+      await list.locator('.batch-failure').filter({ hasText: renamed }).waitFor();
+      await secondRow.locator('.account-unread').filter({ hasText: /^0$/u }).waitFor();
+      const retained = list.getByRole('checkbox', { name: `选择 ${first.messages[0].subject}（${renamed}）`, exact: true });
+      assert.equal(await retained.isChecked(), true);
+      assert.equal(first.messages.filter(({ flags }) => !flags.includes('\\Seen')).length, 207);
+      first.state.rejectStore = false;
+      await button(list, '批量标为已读').click();
+      await list.locator('.batch-result').filter({ hasText: /已将 207 封邮件标为已读/u }).waitFor();
+      await firstRow.locator('.account-unread').filter({ hasText: /^0$/u }).waitFor();
+      assert.ok(first.messages.every(({ flags }) => flags.includes('\\Seen')));
     });
 
     const dbPath = join(profile, 'workspace.sqlite3');
@@ -327,6 +438,9 @@ async function verify() {
       assert.equal(restoredSettings.theme, 'light');
       assert.equal(restoredSettings.readingMode, 'text');
       assert.equal(restoredSettings.closeToTray, true);
+      assert.equal(restoredSettings.accountGrouping, 'custom');
+      assert.deepEqual(restoredSettings.paneWidths, paneWidths);
+      assert.equal(restoredSettings.accounts.find(({ id }) => id === firstId).groupName, '工作邮箱');
       assert.equal(await app.evaluate(({ nativeTheme }) => nativeTheme.themeSource), 'light');
       await chooseTheme(page, app, 'dark');
       const loaded = await page.evaluate(() => window.mailManager.getMessages(null));
@@ -342,7 +456,7 @@ async function verify() {
       const archiveSubject = first.messages[0].subject;
       await button(page, archiveSubject).click();
       await page.getByRole('heading', { name: archiveSubject, exact: true }).waitFor();
-      await page.getByText('café', { exact: true }).waitFor();
+      await page.locator('.plain-message').filter({ hasText: 'café' }).waitFor();
       await button(page, '查看格式化正文').waitFor();
       await button(page, '归档').click();
       await button(page, archiveSubject).waitFor({ state: 'hidden' });
@@ -424,7 +538,7 @@ async function verify() {
     assert.equal(first.commands.some((command) => ['EXPUNGE', 'DELETE'].includes(command)), false);
     assert.ok(first.operations.some(({ command, folderId, uid }) => command === 'UID STORE' && folderId === 'INBOX' && uid === 9));
     assert.ok(second.operations.some(({ command, folderId, target }) => command === 'UID MOVE' && folderId === 'Projects' && target === 'Archive'));
-    console.log('Packaged Windows UI, styled MIME and single scroll, tray preferences, full sync and storage, migration, two-account search, message actions, SMTP and DPAPI passed.');
+    console.log('Packaged Windows UI passed: MIME links and single scroll, account grouping and batch read, storage meters, pane widths, tray, full sync, migration, search, SMTP and DPAPI.');
   } finally {
     await Promise.all(accountFixtures.map((fixture) => fixture.close()));
     assert.equal(dirname(resolve(temporary)), base);

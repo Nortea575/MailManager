@@ -1,7 +1,8 @@
 import { isIP } from 'node:net';
 import { domainToASCII } from 'node:url';
+import { minimumPaneWidths } from '../shared/mail';
 import type {
-  AddAccountInput, MailConnection, MailSearchInput, MailServer, OAuthClientInput, SendMailInput,
+  AddAccountInput, InboxMessageRef, MailConnection, MailSearchInput, MailServer, OAuthClientInput, PaneWidths, SendMailInput,
 } from '../shared/mail';
 import { MailError } from './adapter';
 
@@ -17,6 +18,15 @@ function record(value: unknown): Record<string, unknown> {
     throw new MailError('invalid', '请求内容无效。');
   }
   return value as Record<string, unknown>;
+}
+
+export function paneWidthsInput(value: unknown): PaneWidths {
+  const { sidebarWidth, listWidth } = record(value);
+  if (typeof sidebarWidth !== 'number' || !Number.isSafeInteger(sidebarWidth) || sidebarWidth < minimumPaneWidths.sidebarWidth
+    || typeof listWidth !== 'number' || !Number.isSafeInteger(listWidth) || listWidth < minimumPaneWidths.listWidth) {
+    throw new MailError('invalid', '栏宽无效。');
+  }
+  return { sidebarWidth, listWidth };
 }
 
 export function emailAddress(value: unknown): string {
@@ -131,6 +141,14 @@ export function folderField(value: unknown): string {
   const name = field(value, '邮件文件夹', 1024);
   if (/[\x00-\x1f\x7f]/.test(name)) throw new MailError('invalid', '邮件文件夹无效。');
   return name;
+}
+
+export function inboxMessageRefs(value: unknown): InboxMessageRef[] {
+  if (!Array.isArray(value)) throw new MailError('invalid', '请检查所选邮件。');
+  return Array.from(value, item => {
+    const ref = record(item);
+    return { accountId: field(ref.accountId, '账号 ID', 100), id: field(ref.id, '邮件 ID', 255) };
+  });
 }
 
 function searchText(value: unknown): string | undefined {

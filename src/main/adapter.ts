@@ -30,6 +30,11 @@ export interface AdapterSearchResult extends Omit<SearchCoverage, 'accountId'> {
   messages: MessageHeader[];
 }
 
+export interface InboxReadOutcome {
+  id: string;
+  error?: string;
+}
+
 export interface InlineMailImage {
   contentId: string;
   contentType: string;
@@ -50,6 +55,7 @@ export interface MailAdapter {
   readAttachment(messageId: string, attachmentId: string, folderId?: string): Promise<{ name: string; content: Buffer }>;
   search(filters: MailSearchFilters, folder: MailFolder | null, limit: number): Promise<AdapterSearchResult>;
   setRead(folderId: string, id: string, read: boolean): Promise<void>;
+  markInboxRead(ids: string[], onBatch: (outcomes: InboxReadOutcome[]) => void): Promise<void>;
   archive(folderId: string, id: string): Promise<void>;
   move(folderId: string, id: string, targetFolderId: string): Promise<void>;
   send(message: OutgoingMail): Promise<void>;

@@ -1,5 +1,4 @@
 import { buffer } from 'node:stream/consumers';
-import { convert } from 'html-to-text';
 import { ImapFlow } from 'imapflow';
 import type {
   FetchMessageObject, ImapAttribute, ImapFlowError, ImapResponse, MailboxObject, MessageAddressObject,
@@ -11,10 +10,11 @@ import { createTransport } from 'nodemailer';
 import type { NodemailerError, SMTPTransportOptions } from 'nodemailer';
 import { attachmentLimit, inboxFolder, inboxFolderId, searchLimit } from '../../shared/mail';
 import type {
-  MailAddress, MailAttachment, MailConnection, MailFolder, MailSearchFilters, MessageHeader, ProviderId,
+  MailAddress, MailConnection, MailFolder, MailSearchFilters, MessageHeader, ProviderId,
 } from '../../shared/mail';
 import { MailError } from '../adapter';
-import type { AdapterSearchResult, ImapCredential, InlineMailImage, MailAdapter } from '../adapter';
+import type { AdapterSearchResult, ImapCredential, InboxReadOutcome, MailAdapter } from '../adapter';
+import { readMimeBody, selectMimeParts, type MimePart } from '../mime-parts';
 
 const imapDay = 86_400_000;
 const connectionTimeout = 15_000;
@@ -85,37 +85,23 @@ function isSeen(flags: Set<string>): boolean {
   return Array.from(flags).some(flag => flag.toLowerCase() === '\\seen');
 }
 
-function mimeParts(structure: MessageStructureObject) {
-  const attachments: MailAttachment[] = [];
-  const body = new Map<'text/plain' | 'text/html', string[]>();
-  const images: { part: string; contentId: string; contentType: string; size?: number }[] = [];
-
-  function visit(node: MessageStructureObject) {
-    const id = node.part ?? 'text';
-    const filename = node.dispositionParameters?.filename || node.parameters?.name;
-    const inline = !filename && node.disposition !== 'attachment';
-    if (inline && node.type.startsWith('multipart/')) {
-      node.childNodes?.forEach(visit);
-    } else if (inline && (node.type === 'text/plain' || node.type === 'text/html')) {
-      const parts = body.get(node.type);
-      if (parts) parts.push(id);
-      else body.set(node.type, [id]);
-    } else {
-      const size = node.encoding === 'base64' || node.encoding === 'quoted-printable' ? undefined : node.size;
-      attachments.push({
-        id,
-        name: filename || (node.type === 'message/rfc822' ? '邮件.eml' : '附件 ' + id),
-        contentType: node.type,
-        size: size ?? null,
-      });
-      if (node.id && node.type.startsWith('image/')) {
-        images.push({ part: id, contentId: node.id, contentType: node.type, size });
-      }
-    }
-  }
-
-  visit(structure);
-  return { body, attachments, images };
+function mimePart(node: MessageStructureObject): MimePart<string> {
+  const id = node.part ?? 'text';
+  const filename = node.dispositionParameters?.filename || node.parameters?.name;
+  const size = node.encoding === 'base64' || node.encoding === 'quoted-printable' ? undefined : node.size;
+  return {
+    source: id,
+    file: {
+      id,
+      name: filename || (node.type === 'message/rfc822' ? '邮件.eml' : '附件 ' + id),
+      contentType: node.type,
+      size: size ?? null,
+    },
+    explicitAttachment: Boolean(filename) || node.disposition === 'attachment',
+    contentId: node.id,
+    relatedStart: node.parameters?.start,
+    children: node.type.startsWith('multipart/') ? (node.childNodes ?? []).map(mimePart) : [],
+  };
 }
 
 function checkedUid(id: string, mailbox: MailboxObject): number {
@@ -220,7 +206,7 @@ function summarizeMessage(
     subject: message.envelope.subject ?? '',
     receivedAt: new Date(receivedAt).toISOString(),
     unread: !isSeen(message.flags),
-    hasAttachments: mimeParts(message.bodyStructure).attachments.length > 0,
+    hasAttachments: selectMimeParts(mimePart(message.bodyStructure)).attachments.length > 0,
     folder: folder.name,
     folderId: folder.id,
     ...(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? { size } : {}),
@@ -475,32 +461,14 @@ export function createImapAdapter(
         if (!message.envelope || !message.bodyStructure) {
           throw new MailError('network', 'IMAP 服务器未返回完整的邮件结构。');
         }
-        const { body, attachments, images } = mimeParts(message.bodyStructure);
-        const bodies = new Map<string, string>();
-        for (const [type, ids] of body) {
-          const parts: string[] = [];
-          for (const part of ids) parts.push((await downloadPart(client, uid, part, true)).toString('utf8'));
-          bodies.set(type, parts.join('\n\n'));
-        }
-        const source = bodies.get('text/html');
-        const text = bodies.get('text/plain') || (source ? convert(source, {
-          wordwrap: false,
-          limits: { maxInputLength: attachmentLimit },
-          selectors: [{ selector: 'img', format: 'skip' }, { selector: 'a', options: { ignoreHref: true } }],
-        }) : '');
-        let html = source;
-        if (source && formatHtml) {
-          const inlineImages: InlineMailImage[] = images.map(({ part, ...image }) => ({
-            ...image,
-            async load(maxBytes) {
-              const { content } = await client.download(uid, part, {
-                uid: true, decodeText: false, maxBytes: maxBytes + 1,
-              });
-              return content ? buffer(content) : undefined;
-            },
-          }));
-          html = await formatHtml(source, inlineImages);
-        }
+        const { body, attachments } = selectMimeParts(mimePart(message.bodyStructure));
+        const content = await readMimeBody(body,
+          async part => (await downloadPart(client, uid, part, true)).toString('utf8'),
+          async (part, maxBytes) => {
+            const { content } = await client.download(uid, part, { uid: true, decodeText: false, maxBytes: maxBytes + 1 });
+            return content ? buffer(content) : undefined;
+          }, formatHtml,
+        );
         const envelope = message.envelope;
         const headers = message.headers ? await simpleParser(message.headers) : undefined;
         const rawReferences = headers?.references || envelope.inReplyTo;
@@ -508,9 +476,8 @@ export function createImapAdapter(
           .filter(value => messageIdPattern.test(value));
         const replyTo = addresses(envelope.replyTo);
         return {
-          text,
-          html,
-          attachments,
+          ...content,
+          attachments: attachments.map(({ file }) => file),
           recipients: addresses(envelope.to),
           replyTo: replyTo.length ? replyTo : addresses(envelope.from),
           messageId: envelope.messageId && messageIdPattern.test(envelope.messageId) ? envelope.messageId : undefined,
@@ -527,9 +494,9 @@ export function createImapAdapter(
         const message = await client.fetchOne(uid, { bodyStructure: true }, { uid: true });
         if (!message) throw new MailError('missing', missingMessage);
         if (!message.bodyStructure) throw new MailError('network', 'IMAP 服务器未返回完整的邮件结构。');
-        const attachment = mimeParts(message.bodyStructure).attachments.find(({ id }) => id === attachmentId);
+        const attachment = selectMimeParts(mimePart(message.bodyStructure)).attachments.find(({ file }) => file.id === attachmentId);
         if (!attachment) throw new MailError('missing', '找不到此附件。');
-        return { name: attachment.name, content: await downloadPart(client, uid, attachment.id, false) };
+        return { name: attachment.file.name, content: await downloadPart(client, uid, attachment.source, false) };
       });
     },
 
@@ -548,6 +515,43 @@ export function createImapAdapter(
         if (!updated) throw new MailError('missing', missingMessage);
         if (!updated.flags || isSeen(updated.flags) !== read) {
           throw new MailError('invalid', '邮箱服务器未保存已读状态变更。');
+        }
+      });
+    },
+
+    async markInboxRead(ids, onBatch) {
+      await withImap(async client => {
+        const mailbox = await openFolder(client, inboxFolderId, false);
+        const options = { uid: true };
+        for (let offset = 0; offset < ids.length; offset += 200) {
+          const outcomes: InboxReadOutcome[] = [];
+          const idsByUid = new Map<number, string>();
+          for (const id of ids.slice(offset, offset + 200)) {
+            try {
+              idsByUid.set(checkedUid(id, mailbox), id);
+            } catch (error) {
+              if (!(error instanceof MailError)) throw error;
+              outcomes.push({ id, error: error.message });
+            }
+          }
+
+          if (idsByUid.size) {
+            const uids = [...idsByUid.keys()];
+            const applied = await client.messageFlagsAdd(uids, ['\\Seen'], { ...options, silent: true });
+            if (applied) {
+              const messages = await client.fetchAll(uids, { flags: true }, options);
+              const byUid = new Map(messages.map(message => [message.uid, message]));
+              for (const [uid, id] of idsByUid) {
+                const message = byUid.get(uid);
+                if (!message) outcomes.push({ id, error: missingMessage });
+                else if (message.flags && isSeen(message.flags)) outcomes.push({ id });
+                else outcomes.push({ id, error: '邮箱服务器未保存已读状态变更。' });
+              }
+            } else {
+              for (const id of idsByUid.values()) outcomes.push({ id, error: '邮箱服务器未确认已读状态变更。' });
+            }
+          }
+          onBatch(outcomes);
         }
       });
     },
