@@ -107,7 +107,8 @@ async function verify() {
   const saved = join(temporary, '本机收件样本.bin');
   const accountFixtures = [];
   try {
-    const first = await startMailFixture({ username: 'first@example.test', subject: '第一账号收件测试' });
+    const first = await startMailFixture({ username: 'first@example.test', subject: '第一账号收件测试',
+      styledReading: true, olderMessages: 305 });
     accountFixtures.push(first);
     const second = await startMailFixture({ username: 'second@example.test', subject: '第二账号收件测试', smtpSecurity: 'tls' });
     accountFixtures.push(second);
@@ -124,21 +125,85 @@ async function verify() {
       assert.equal(await page.evaluate(() => 'setPreviewEnabled' in window.mailManager), false);
       const initial = await page.evaluate(() => window.mailManager.getWorkspace());
       const appVersion = await app.evaluate(({ app }) => app.getVersion());
-      assert.deepEqual(initial, { appVersion, theme: 'dark', credentialsAvailable: true, accounts: [], oauthConfigured: { gmail: false, outlook: false } });
+      assert.deepEqual(initial, { appVersion, theme: 'dark', readingMode: 'html', closeToTray: false,
+        credentialsAvailable: true, accounts: [], oauthConfigured: { gmail: false, outlook: false } });
       await chooseTheme(page, app, 'light');
       if (process.env.MAILMANAGER_CAPTURE_DIR) {
         await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '空工作台.png') });
       }
       await addByUi(page, firstName, first);
+      const syncAccountId = (await page.evaluate(() => window.mailManager.getWorkspace())).accounts[0].id;
+      const oldestSubject = '早期邮件 305';
+      await page.waitForFunction(async ({ id, subject }) => {
+        const folders = await window.mailManager.getFolders(id);
+        const inbox = await window.mailManager.getMessages(id);
+        return folders.ok && inbox.ok && inbox.value.some((entry) => entry.subject === subject) &&
+          folders.value.some((folder) => folder.id === 'Projects' && folder.fullySynced);
+      }, { id: syncAccountId, subject: oldestSubject });
+      const storage = await page.evaluate(() => window.mailManager.getMailStorage());
+      assert.equal(storage.ok, true);
+      assert.ok(storage.value.databaseBytes > 0);
+      const usage = storage.value.accounts.find((account) => account.accountId === syncAccountId);
+      assert.equal(usage.source, 'indexed');
+      assert.ok(usage.indexedMessages > 300 && usage.localIndexBytes > 0 && usage.mailBytes >= 305 * 900);
+      await button(page, '设置').click();
+      await button(accountDialog(page, '设置'), '查看占用空间').click();
+      const space = accountDialog(page, '邮件占用空间');
+      await space.getByText(firstName, { exact: true }).waitFor();
+      await space.getByText('已同步邮件大小（估算）', { exact: true }).waitFor();
+      if (process.env.MAILMANAGER_CAPTURE_DIR) {
+        await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '邮件占用空间.png'), scale: 'css' });
+      }
+      await button(space, '关闭窗口').click();
       await button(page, first.messages[0].subject).click();
       await page.getByRole('heading', { name: first.messages[0].subject }).waitFor();
-      await button(page, '查看格式化正文').click();
-      await page.frameLocator('iframe[title="邮件正文"]').getByText('本机邮件正文', { exact: true }).waitFor();
+      const reader = page.frameLocator('iframe[title="邮件正文"]');
+      const htmlText = reader.getByText('本机邮件正文', { exact: true });
+      await htmlText.waitFor();
+      assert.equal(await htmlText.evaluate((element) => getComputedStyle(element.closest('td')).backgroundColor), 'rgb(212, 228, 255)');
+      assert.equal(await reader.locator('#reader-fixture').evaluate((element) => element.style.minHeight), '');
+      const image = await reader.getByRole('img', { name: '邮件内嵌图片' }).evaluate(async (element) => {
+        await element.decode();
+        return { local: element.src.startsWith('data:image/gif;'), width: element.naturalWidth };
+      });
+      assert.deepEqual(image, { local: true, width: 1 });
+      await page.waitForFunction(() => {
+        const frame = document.querySelector('iframe[title="邮件正文"]');
+        const reader = document.querySelector('.reading-scroll');
+        const documentScroll = frame?.contentDocument?.scrollingElement;
+        return documentScroll && reader && frame.clientHeight > reader.clientHeight &&
+          documentScroll.scrollHeight <= frame.clientHeight + 1;
+      });
+      await reader.getByText('长邮件正文结束', { exact: true }).scrollIntoViewIfNeeded();
+      assert.ok(await page.locator('.reading-scroll').evaluate((element) => element.scrollTop) > 0);
+      assert.equal(await htmlText.evaluate((element) => element.ownerDocument.scrollingElement.scrollTop), 0);
+      assert.equal(await page.locator('.account-row').filter({ hasText: firstName }).locator('.connection-dot').count(), 0);
+      if (process.env.MAILMANAGER_CAPTURE_DIR) {
+        await htmlText.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '格式化邮件.png'), scale: 'css' });
+      }
       await button(page, '查看纯文本').click();
       await page.getByText('café', { exact: true }).waitFor();
       if (process.env.MAILMANAGER_CAPTURE_DIR) {
         await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '白昼工作台.png'), scale: 'css' });
       }
+
+      await button(page, '设置').click();
+      const settings = accountDialog(page, '设置');
+      await settings.getByLabel('默认阅读格式', { exact: true }).selectOption('text');
+      await page.waitForFunction(async () => (await window.mailManager.getWorkspace()).readingMode === 'text');
+      await settings.getByRole('checkbox', { name: '关闭窗口时最小化到系统托盘', exact: true }).check();
+      await page.waitForFunction(async () => (await window.mailManager.getWorkspace()).closeToTray);
+      await button(settings, '关闭窗口').click();
+      assert.equal(await app.evaluate(({ BrowserWindow }) => {
+        const window = BrowserWindow.getAllWindows()[0];
+        window.close();
+        return window.isVisible();
+      }), false);
+      assert.equal(await app.evaluate(({ app, BrowserWindow }) => {
+        app.emit('second-instance', {}, [], '');
+        return BrowserWindow.getAllWindows()[0].isVisible();
+      }), true);
 
       await app.evaluate(({ dialog }, paths) => {
         dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [paths.outgoing] });
@@ -258,7 +323,10 @@ async function verify() {
     await withApp(profile, caFile, async (page, app) => {
       await button(page, '管理账号').waitFor();
       await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
-      assert.equal((await page.evaluate(() => window.mailManager.getWorkspace())).theme, 'light');
+      const restoredSettings = await page.evaluate(() => window.mailManager.getWorkspace());
+      assert.equal(restoredSettings.theme, 'light');
+      assert.equal(restoredSettings.readingMode, 'text');
+      assert.equal(restoredSettings.closeToTray, true);
       assert.equal(await app.evaluate(({ nativeTheme }) => nativeTheme.themeSource), 'light');
       await chooseTheme(page, app, 'dark');
       const loaded = await page.evaluate(() => window.mailManager.getMessages(null));
@@ -274,6 +342,8 @@ async function verify() {
       const archiveSubject = first.messages[0].subject;
       await button(page, archiveSubject).click();
       await page.getByRole('heading', { name: archiveSubject, exact: true }).waitFor();
+      await page.getByText('café', { exact: true }).waitFor();
+      await button(page, '查看格式化正文').waitFor();
       await button(page, '归档').click();
       await button(page, archiveSubject).waitFor({ state: 'hidden' });
       assert.ok(first.folders.get('Archive').messages.some(({ subject }) => subject === archiveSubject));
@@ -286,7 +356,7 @@ async function verify() {
       await button(rail, new RegExp('^' + secondName)).click();
       await button(rail, 'Projects').click();
       await button(page, 'Recent project update').waitFor();
-      assert.equal(await button(page, historySubject).count(), 0);
+      await button(page, historySubject).waitFor();
 
       const historyDate = second.folders.get('Projects').messages.find(({ subject }) => subject === historySubject).date;
       const historySecond = Math.floor(historyDate.getTime() / 1000) * 1000;
@@ -319,10 +389,15 @@ async function verify() {
       assert.ok(first.folders.get('Projects').messages.some(({ subject }) => subject === historySubject));
       await button(page, '返回本机结果').click();
       await page.getByRole('searchbox', { name: '搜索邮件' }).fill('');
+      const projectCache = await page.evaluate((id) => window.mailManager.getMessages(id, 'Projects'), firstId);
+      assert.ok(projectCache.ok && projectCache.value.some(({ subject }) => subject === historySubject));
+      await button(page, '同步全部邮件').click();
+      await page.getByText(/同步未覆盖全部目标文件夹.*收件测试改名/).waitFor();
+      assert.deepEqual(await page.evaluate((id) => window.mailManager.getMessages(id, 'Projects'), firstId), projectCache);
       first.state.failedFolders.clear();
 
-      first.state.rejectSearch = true;
-      await button(page, '同步收件箱').click();
+      for (const folder of first.folders.keys()) first.state.failedFolders.add(folder);
+      await button(page, '同步全部邮件').click();
       await page.getByText(/当前未能检查.*收件测试改名/).first().waitFor();
       const state = await page.evaluate(() => window.mailManager.getWorkspace());
       assert.equal(state.accounts.find(({ id }) => id === firstId).status, 'offline');
@@ -349,7 +424,7 @@ async function verify() {
     assert.equal(first.commands.some((command) => ['EXPUNGE', 'DELETE'].includes(command)), false);
     assert.ok(first.operations.some(({ command, folderId, uid }) => command === 'UID STORE' && folderId === 'INBOX' && uid === 9));
     assert.ok(second.operations.some(({ command, folderId, target }) => command === 'UID MOVE' && folderId === 'Projects' && target === 'Archive'));
-    console.log('Installed Windows UI, migration, theme persistence, two-account search coverage, marking, archive, move, MIME attachments, SMTP compose/reply and DPAPI passed.');
+    console.log('Packaged Windows UI, styled MIME and single scroll, tray preferences, full sync and storage, migration, two-account search, message actions, SMTP and DPAPI passed.');
   } finally {
     await Promise.all(accountFixtures.map((fixture) => fixture.close()));
     assert.equal(dirname(resolve(temporary)), base);

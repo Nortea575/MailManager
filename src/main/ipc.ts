@@ -65,6 +65,16 @@ export function registerIpc(
     applyTheme(theme);
     return null;
   });
+  on('workspace:set-reading-mode', (mode) => {
+    if (mode !== 'html' && mode !== 'text') throw new MailError('invalid', '请选择 HTML 或纯文本阅读模式。');
+    workspace.setReadingMode(mode);
+    return null;
+  });
+  on('workspace:set-close-to-tray', (enabled) => {
+    if (typeof enabled !== 'boolean') throw new MailError('invalid', '请选择是否关闭到托盘。');
+    workspace.setCloseToTray(enabled);
+    return null;
+  });
   ipcMain.handle('workspace:get-update-state', (event) => {
     requireWorkspaceFrame(event);
     return updates.getState();
@@ -75,6 +85,7 @@ export function registerIpc(
   on('mail:folders', (id) => client.getFolders(account(id)));
   on('mail:list', (id, folderId) => client.getMessages(id === null ? null : account(id), optionalFolder(folderId)));
   on('mail:sync', (id, folderId) => client.syncAccount(account(id), optionalFolder(folderId)));
+  on('mail:storage', () => client.getMailStorage());
   on('mail:read', (id, messageId, folderId) => client.getMessage(account(id), message(messageId), optionalFolder(folderId)));
   on('mail:save-attachment', (id, messageId, attachmentId, folderId) => client.saveAttachment(
     account(id), message(messageId), attachment(attachmentId), optionalFolder(folderId),

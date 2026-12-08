@@ -1,24 +1,26 @@
 import { ArrowsClockwiseIcon, DownloadSimpleIcon, MoonIcon, SunIcon } from '@phosphor-icons/react';
 import { useEffect, useState } from 'react';
-import type { AppUpdateInfo, MailAccount, MailResult, MailTheme } from '../shared/mail';
+import type { AppUpdateInfo, MailReadingMode, MailResult, MailTheme, WorkspaceState } from '../shared/mail';
 import { DotRemoteSettings } from './dot-remote';
 import { DotSettings } from './dot-settings';
+import { MailStorageSettings } from './mail-storage-settings';
 import { MailDialog, mailError, mailRequest } from './mail-ui';
 
-export function PreferencesDialog({ theme, appVersion, accounts, onChange, onClose }: {
+export function PreferencesDialog({ theme, workspace, onThemeChange, onReadingModeChange, onCloseToTrayChange, onClose }: {
   theme: MailTheme;
-  appVersion?: string;
-  accounts: MailAccount[];
-  onChange: (theme: MailTheme) => void;
+  workspace: WorkspaceState | null;
+  onThemeChange: (theme: MailTheme) => void;
+  onReadingModeChange: (mode: MailReadingMode) => void;
+  onCloseToTrayChange: (enabled: boolean) => void;
   onClose: () => void;
 }) {
-  const [page, setPage] = useState<'settings' | 'dot' | 'remote'>('settings');
-  const [pending, setPending] = useState<MailTheme | null>(null);
+  const [page, setPage] = useState<'settings' | 'storage' | 'dot' | 'remote'>('settings');
+  const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const [update, setUpdate] = useState<AppUpdateInfo>();
   const [updatePending, setUpdatePending] = useState(false);
   const [updateError, setUpdateError] = useState('');
-  const currentVersion = appVersion ?? update?.currentVersion;
+  const currentVersion = workspace?.appVersion ?? update?.currentVersion;
   const status = update?.status ?? 'idle';
   const checkDisabled = updatePending || status === 'checking' || status === 'downloading' ||
     status === 'downloaded' || status === 'installing';
@@ -41,17 +43,16 @@ export function PreferencesDialog({ theme, appVersion, accounts, onChange, onClo
     };
   }, []);
 
-  async function choose(next: MailTheme) {
-    if (next === theme) return;
-    setPending(next);
+  async function savePreference<T>(next: T, request: (value: T) => Promise<MailResult<null>>, onSaved: (value: T) => void, fallback: string) {
+    setPending(true);
     setError('');
     try {
-      await mailRequest(window.mailManager.setTheme(next));
-      onChange(next);
+      await mailRequest(request(next));
+      onSaved(next);
     } catch (cause) {
-      setError(mailError(cause, '无法保存主题，请重试。'));
+      setError(mailError(cause, fallback));
     } finally {
-      setPending(null);
+      setPending(false);
     }
   }
 
@@ -68,25 +69,53 @@ export function PreferencesDialog({ theme, appVersion, accounts, onChange, onClo
     }
   }
 
-  const title = page === 'settings' ? '设置' : page === 'dot' ? 'Dot' : '远程安装与管理';
+  const title = { settings: '设置', storage: '邮件占用空间', dot: 'Dot', remote: '远程安装与管理' }[page];
 
   return (
-    <MailDialog title={title} busy={pending !== null} onClose={onClose}>
+    <MailDialog title={title} busy={pending} onClose={onClose}>
       {page === 'settings' && <div className="dialog-body">
         <h3 className="preferences-label">外观</h3>
         <div className="theme-options" role="group" aria-label="主题">
           <button type="button" className="theme-option" aria-pressed={theme === 'light'}
-            disabled={pending !== null} onClick={() => void choose('light')}>
+            disabled={pending} onClick={() => {
+              if (theme !== 'light') void savePreference('light', window.mailManager.setTheme, onThemeChange, '无法保存主题，请重试。');
+            }}>
             <SunIcon size={22} aria-hidden="true" />白昼
           </button>
           <button type="button" className="theme-option" aria-pressed={theme === 'dark'}
-            disabled={pending !== null} onClick={() => void choose('dark')}>
+            disabled={pending} onClick={() => {
+              if (theme !== 'dark') void savePreference('dark', window.mailManager.setTheme, onThemeChange, '无法保存主题，请重试。');
+            }}>
             <MoonIcon size={22} aria-hidden="true" />黑夜
           </button>
         </div>
-        {pending && <p className="form-hint" role="status">正在保存主题…</p>}
+        {workspace && <>
+          <div className="preferences-section preferences-row">
+            <label className="preferences-label" htmlFor="reading-mode">默认阅读格式</label>
+            <select id="reading-mode" value={workspace.readingMode} disabled={pending}
+              onChange={(event) => void savePreference(event.currentTarget.value as MailReadingMode,
+                window.mailManager.setReadingMode, onReadingModeChange, '无法保存默认阅读格式，请重试。')}>
+              <option value="html">格式化正文</option>
+              <option value="text">纯文本</option>
+            </select>
+          </div>
+          <section className="preferences-section" aria-labelledby="preferences-window-title">
+            <h3 className="preferences-label" id="preferences-window-title">窗口行为</h3>
+            <label className="preferences-toggle">
+              <input type="checkbox" checked={workspace.closeToTray} disabled={pending}
+                onChange={(event) => void savePreference(event.currentTarget.checked, window.mailManager.setCloseToTray,
+                  onCloseToTrayChange, '无法保存窗口行为，请重试。')} />
+              关闭窗口时最小化到系统托盘
+            </label>
+          </section>
+        </>}
+        {pending && <p className="form-hint" role="status">正在保存设置…</p>}
         {error && <p className="form-error" role="alert">{error}</p>}
-        <section className="preferences-updates" aria-labelledby="preferences-updates-title">
+        <section className="preferences-section dot-row" aria-labelledby="preferences-storage-title">
+          <h3 className="preferences-label" id="preferences-storage-title">邮件占用空间</h3>
+          <button type="button" className="quiet-button" onClick={() => setPage('storage')}>查看占用空间</button>
+        </section>
+        <section className="preferences-section" aria-labelledby="preferences-updates-title">
           <h3 className="preferences-label" id="preferences-updates-title">软件更新</h3>
           <p className="preferences-version">当前版本 <strong>{currentVersion ?? '—'}</strong></p>
           <div className="preferences-update-actions">
@@ -131,12 +160,13 @@ export function PreferencesDialog({ theme, appVersion, accounts, onChange, onClo
           )}
           {(updateError || update?.error) && <p className="form-error preferences-update-feedback" role="alert">{updateError || update?.error}</p>}
         </section>
-        <section className="preferences-updates dot-row" aria-labelledby="preferences-dot-title">
+        <section className="preferences-section dot-row" aria-labelledby="preferences-dot-title">
           <h3 className="preferences-label" id="preferences-dot-title">Dot</h3>
           <button type="button" className="quiet-button" onClick={() => setPage('dot')}>配置 Dot</button>
         </section>
       </div>}
-      {page === 'dot' && <DotSettings accounts={accounts} onBack={() => setPage('settings')} onRemote={() => setPage('remote')} />}
+      {page === 'storage' && <MailStorageSettings onBack={() => setPage('settings')} />}
+      {page === 'dot' && <DotSettings accounts={workspace?.accounts ?? []} onBack={() => setPage('settings')} onRemote={() => setPage('remote')} />}
       {page === 'remote' && <DotRemoteSettings onBack={() => setPage('dot')} />}
     </MailDialog>
   );

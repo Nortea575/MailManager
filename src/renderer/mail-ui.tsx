@@ -130,5 +130,6 @@ export function MailDialog({ title, children, busy, onClose }: {
 export function fileSize(size: number) {
   if (size < 1024) return `${size} B`;
   if (size < 1024 ** 2) return `${(size / 1024).toFixed(1)} KB`;
+  if (size >= 1024 ** 3) return `${(size / 1024 ** 3).toFixed(1)} GB`;
   return `${(size / 1024 ** 2).toFixed(1)} MB`;
 }

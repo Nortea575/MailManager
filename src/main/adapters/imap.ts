@@ -2,7 +2,8 @@ import { buffer } from 'node:stream/consumers';
 import { convert } from 'html-to-text';
 import { ImapFlow } from 'imapflow';
 import type {
-  ImapAttribute, ImapFlowError, ImapResponse, MailboxObject, MessageAddressObject, MessageStructureObject, SearchObject,
+  FetchMessageObject, ImapAttribute, ImapFlowError, ImapResponse, MailboxObject, MessageAddressObject,
+  MessageStructureObject, SearchObject,
 } from 'imapflow';
 import { encodePath, hasCapability } from 'imapflow/lib/tools';
 import { simpleParser } from 'mailparser';
@@ -13,13 +14,14 @@ import type {
   MailAddress, MailAttachment, MailConnection, MailFolder, MailSearchFilters, MessageHeader, ProviderId,
 } from '../../shared/mail';
 import { MailError } from '../adapter';
-import type { AdapterSearchResult, ImapCredential, MailAdapter } from '../adapter';
+import type { AdapterSearchResult, ImapCredential, InlineMailImage, MailAdapter } from '../adapter';
 
 const imapDay = 86_400_000;
 const connectionTimeout = 15_000;
 const socketTimeout = 45_000;
 const messageIdPattern = /^<[^<>\s@]+@[^<>\s]+>$/u;
 const missingMessage = '这封邮件已不在当前文件夹中，请同步后重试。';
+const summaryFields = { envelope: true, flags: true, bodyStructure: true, size: true };
 const folderKinds = new Map<string, MailFolder['kind']>([
   ['\\inbox', 'inbox'], ['\\sent', 'sent'], ['\\archive', 'archive'], ['\\all', 'all'],
   ['\\drafts', 'drafts'], ['\\junk', 'junk'], ['\\trash', 'trash'],
@@ -86,6 +88,7 @@ function isSeen(flags: Set<string>): boolean {
 function mimeParts(structure: MessageStructureObject) {
   const attachments: MailAttachment[] = [];
   const body = new Map<'text/plain' | 'text/html', string[]>();
+  const images: { part: string; contentId: string; contentType: string; size?: number }[] = [];
 
   function visit(node: MessageStructureObject) {
     const id = node.part ?? 'text';
@@ -98,17 +101,21 @@ function mimeParts(structure: MessageStructureObject) {
       if (parts) parts.push(id);
       else body.set(node.type, [id]);
     } else {
+      const size = node.encoding === 'base64' || node.encoding === 'quoted-printable' ? undefined : node.size;
       attachments.push({
         id,
         name: filename || (node.type === 'message/rfc822' ? '邮件.eml' : '附件 ' + id),
         contentType: node.type,
-        size: node.encoding === 'base64' || node.encoding === 'quoted-printable' ? null : node.size ?? null,
+        size: size ?? null,
       });
+      if (node.id && node.type.startsWith('image/')) {
+        images.push({ part: id, contentId: node.id, contentType: node.type, size });
+      }
     }
   }
 
   visit(structure);
-  return { body, attachments };
+  return { body, attachments, images };
 }
 
 function checkedUid(id: string, mailbox: MailboxObject): number {
@@ -200,6 +207,32 @@ async function folderPermissions(client: ImapFlow, folder: MailFolder): Promise<
   };
 }
 
+function summarizeMessage(
+  message: FetchMessageObject, folder: MailFolder, uidValidity: bigint, receivedAt: number,
+): MessageHeader {
+  if (!message.envelope || !message.flags || !message.bodyStructure) {
+    throw new MailError('network', 'IMAP 服务器未返回完整的邮件摘要。');
+  }
+  const size = message.size;
+  return {
+    id: String(uidValidity) + ':' + message.uid,
+    sender: addresses(message.envelope.from)[0] ?? { name: '未知发件人', address: '' },
+    subject: message.envelope.subject ?? '',
+    receivedAt: new Date(receivedAt).toISOString(),
+    unread: !isSeen(message.flags),
+    hasAttachments: mimeParts(message.bodyStructure).attachments.length > 0,
+    folder: folder.name,
+    folderId: folder.id,
+    ...(typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? { size } : {}),
+  };
+}
+
+function receivedTime(internalDate: FetchMessageObject['internalDate']): number {
+  const receivedAt = internalDate ? new Date(internalDate).getTime() : NaN;
+  if (!Number.isFinite(receivedAt)) throw new MailError('network', 'IMAP 服务器未返回有效的邮件接收时间。');
+  return receivedAt;
+}
+
 async function folderHeaders(
   client: ImapFlow, folder: MailFolder, filters: MailSearchFilters, limit: number,
 ): Promise<{ messages: MessageHeader[]; limited: boolean }> {
@@ -221,40 +254,20 @@ async function folderHeaders(
   for (let offset = 0; offset < uids.length; offset += 500) {
     const dates = client.fetch(uids.slice(offset, offset + 500), { internalDate: true }, { uid: true });
     for await (const { uid, internalDate } of dates) {
-      const receivedAt = internalDate ? new Date(internalDate).getTime() : NaN;
-      if (!Number.isFinite(receivedAt)) {
-        throw new MailError('network', 'IMAP 服务器未返回有效的邮件接收时间。');
-      }
+      const receivedAt = receivedTime(internalDate);
       if (receivedAt >= since && receivedAt < before) candidates.push({ uid, receivedAt });
     }
   }
   candidates.sort((a, b) => b.receivedAt - a.receivedAt || b.uid - a.uid);
   const selected = candidates.slice(0, limit);
   if (!selected.length) return { messages: [], limited: candidates.length > limit };
-  const messages = await client.fetchAll(selected.map(({ uid }) => uid), {
-    envelope: true,
-    flags: true,
-    bodyStructure: true,
-  }, { uid: true });
+  const messages = await client.fetchAll(selected.map(({ uid }) => uid), summaryFields, { uid: true });
   const byUid = new Map(messages.map(message => [message.uid, message]));
   return {
     limited: candidates.length > limit,
     messages: selected.flatMap(({ uid, receivedAt }) => {
       const message = byUid.get(uid);
-      if (!message) return [];
-      if (!message.envelope || !message.flags || !message.bodyStructure) {
-        throw new MailError('network', 'IMAP 服务器未返回完整的邮件摘要。');
-      }
-      return [{
-        id: String(mailbox.uidValidity) + ':' + uid,
-        sender: addresses(message.envelope.from)[0] ?? { name: '未知发件人', address: '' },
-        subject: message.envelope.subject ?? '',
-        receivedAt: new Date(receivedAt).toISOString(),
-        unread: !isSeen(message.flags),
-        hasAttachments: mimeParts(message.bodyStructure).attachments.length > 0,
-        folder: folder.name,
-        folderId: folder.id,
-      }];
+      return message ? [summarizeMessage(message, folder, mailbox.uidValidity, receivedAt)] : [];
     }),
   };
 }
@@ -384,6 +397,41 @@ export function createImapAdapter(
 
     listFolder,
 
+    async scanFolder(folder, onBatch) {
+      await withImap(async client => {
+        const mailbox = await openFolder(client, folder.id);
+        if (mailbox.exists === 0) return;
+        const uids = await client.search({ deleted: false }, { uid: true, strict: true });
+        if (!uids) throw new MailError('network', 'IMAP 服务器拒绝了文件夹索引。');
+        const fields = { ...summaryFields, internalDate: true };
+        for (let offset = 0; offset < uids.length; offset += 100) {
+          const requestedUids = uids.slice(offset, offset + 100);
+          const messages = await client.fetchAll(requestedUids, fields, { uid: true });
+          const byUid = new Map(messages.map(message => [message.uid, message]));
+          const headers = requestedUids.flatMap(uid => {
+            const message = byUid.get(uid);
+            if (!message || [...(message.flags ?? [])].some(flag => flag.toLowerCase() === '\\deleted')) return [];
+            return [summarizeMessage(message, folder, mailbox.uidValidity, receivedTime(message.internalDate))];
+          });
+          if (headers.length) onBatch(headers);
+        }
+      });
+    },
+
+    async getStorageQuota() {
+      return withImap(async client => {
+        const quota = await client.getQuota(inboxFolderId);
+        if (!quota || !quota.storage) return null;
+        const { usage: usedBytes, limit: limitBytes } = quota.storage;
+        if (typeof usedBytes !== 'number' || !Number.isSafeInteger(usedBytes) || usedBytes < 0) return null;
+        return typeof limitBytes === 'number' && Number.isSafeInteger(limitBytes) && limitBytes >= 0
+          ? { usedBytes, limitBytes } : { usedBytes };
+      }).catch((error: unknown) => {
+        if (error instanceof MailError) return null;
+        throw error;
+      });
+    },
+
     async search(filters, folder, limit) {
       const coverage: AdapterSearchResult = { checkedFolders: [], notCheckedFolders: [], limited: false, messages: [] };
       const resultLimit = Math.min(limit, searchLimit);
@@ -414,7 +462,7 @@ export function createImapAdapter(
       }
     },
 
-    async readMessage(id, folderId = inboxFolderId) {
+    async readMessage(id, folderId = inboxFolderId, formatHtml) {
       return withImap(async client => {
         const mailbox = await openFolder(client, folderId);
         const uid = checkedUid(id, mailbox);
@@ -427,19 +475,32 @@ export function createImapAdapter(
         if (!message.envelope || !message.bodyStructure) {
           throw new MailError('network', 'IMAP 服务器未返回完整的邮件结构。');
         }
-        const { body, attachments } = mimeParts(message.bodyStructure);
+        const { body, attachments, images } = mimeParts(message.bodyStructure);
         const bodies = new Map<string, string>();
         for (const [type, ids] of body) {
           const parts: string[] = [];
           for (const part of ids) parts.push((await downloadPart(client, uid, part, true)).toString('utf8'));
           bodies.set(type, parts.join('\n\n'));
         }
-        const html = bodies.get('text/html');
-        const text = bodies.get('text/plain') || (html ? convert(html, {
+        const source = bodies.get('text/html');
+        const text = bodies.get('text/plain') || (source ? convert(source, {
           wordwrap: false,
           limits: { maxInputLength: attachmentLimit },
           selectors: [{ selector: 'img', format: 'skip' }, { selector: 'a', options: { ignoreHref: true } }],
         }) : '');
+        let html = source;
+        if (source && formatHtml) {
+          const inlineImages: InlineMailImage[] = images.map(({ part, ...image }) => ({
+            ...image,
+            async load(maxBytes) {
+              const { content } = await client.download(uid, part, {
+                uid: true, decodeText: false, maxBytes: maxBytes + 1,
+              });
+              return content ? buffer(content) : undefined;
+            },
+          }));
+          html = await formatHtml(source, inlineImages);
+        }
         const envelope = message.envelope;
         const headers = message.headers ? await simpleParser(message.headers) : undefined;
         const rawReferences = headers?.references || envelope.inReplyTo;

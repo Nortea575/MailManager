@@ -30,12 +30,23 @@ export interface AdapterSearchResult extends Omit<SearchCoverage, 'accountId'> {
   messages: MessageHeader[];
 }
 
+export interface InlineMailImage {
+  contentId: string;
+  contentType: string;
+  size?: number;
+  load(maxBytes: number): Promise<Buffer | undefined>;
+}
+
+export type FormatMailHtml = (html: string, images: InlineMailImage[]) => Promise<string | undefined>;
+
 export interface MailAdapter {
   test(): Promise<void>;
   listInbox(since: Date, limit: number): Promise<MessageHeader[]>;
   listFolders(): Promise<MailFolder[]>;
   listFolder(folder: MailFolder, since: Date, limit: number): Promise<MessageHeader[]>;
-  readMessage(id: string, folderId?: string): Promise<MessageBody>;
+  scanFolder(folder: MailFolder, onBatch: (headers: MessageHeader[]) => void): Promise<void>;
+  getStorageQuota?(): Promise<{ usedBytes: number; limitBytes?: number } | null>;
+  readMessage(id: string, folderId?: string, formatHtml?: FormatMailHtml): Promise<MessageBody>;
   readAttachment(messageId: string, attachmentId: string, folderId?: string): Promise<{ name: string; content: Buffer }>;
   search(filters: MailSearchFilters, folder: MailFolder | null, limit: number): Promise<AdapterSearchResult>;
   setRead(folderId: string, id: string, read: boolean): Promise<void>;

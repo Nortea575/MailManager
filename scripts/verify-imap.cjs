@@ -125,6 +125,8 @@ async function startMailFixture({
   smtpSecurity = 'starttls',
   archive = 'Archive',
   moveCapability = 'MOVE',
+  styledReading = false,
+  olderMessages = 0,
 } = {}) {
   const directory = await mkdtemp(resolve(tmpdir(), 'mailmanager-imap-'));
   const caPath = resolve(directory, 'ca.pem');
@@ -137,6 +139,35 @@ async function startMailFixture({
   const now = Date.now();
   const folders = folderLayout(subject, now, archive);
   const messages = folders.get('INBOX').messages;
+  if (olderMessages) {
+    const template = messages[1];
+    for (let index = 0; index < olderMessages; index++) {
+      messages.push({ ...template, uid: 100 + index, date: new Date(now - (60 + index) * day),
+        subject: '早期邮件 ' + (index + 1) });
+    }
+    folders.get('INBOX').nextUid = 100 + olderMessages;
+  }
+  if (styledReading) {
+    const formatted = Buffer.from('<style>.fixture-card{background-color:#d4e4ff;border-radius:18px}</style><div id="reader-fixture" style="min-height:100vh">'
+      + '<table width="520" align="center"><tr><td class="fixture-card" style="padding:18px">'
+      + '<p>本机邮件正文</p><img src="cid:reader@fixture.test" alt="邮件内嵌图片" width="40" height="28"></td></tr></table>'
+      + '<p>用来验证长邮件只有一个滚动区的正文。</p>'.repeat(56) + '<p>长邮件正文结束</p></div>');
+    const picture = 'R0lGODlhAQABAIAAAP8AAP///yH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==';
+    const styledStructure = '("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "8BIT" ' + formatted.length + ' 1 NIL NIL NIL)';
+    const inlineStructure = '("IMAGE" "GIF" ("NAME" "card.gif") "<reader@fixture.test>" NIL "BASE64" ' + picture.length
+      + ' NIL ("INLINE" ("FILENAME" "card.gif")) NIL NIL)';
+    messages[0].structure = '((' + plainStructure + '(' + styledStructure + inlineStructure
+      + ' "RELATED" ("TYPE" "text/html") NIL NIL) "ALTERNATIVE" NIL NIL NIL)' + attachmentStructure + ' "MIXED" NIL NIL NIL)';
+    messages[0].parts = {
+      '1.1': messages[0].parts['1.1'], '1.1.MIME': plainHeader,
+      '1.2.1': formatted, '1.2.1.MIME': htmlHeader,
+      '1.2.2': Buffer.from(picture), '1.2.2.MIME': Buffer.from(
+        'Content-Type: image/gif; name="card.gif"\r\nContent-ID: <reader@fixture.test>\r\n'
+        + 'Content-Disposition: inline; filename="card.gif"\r\nContent-Transfer-Encoding: base64\r\n\r\n',
+      ),
+      2: messages[0].parts[2], '2.MIME': attachmentHeader,
+    };
+  }
   const received = [];
   const commands = [];
   const downloadedParts = [];

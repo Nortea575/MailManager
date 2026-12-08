@@ -1,4 +1,4 @@
-import { app, BrowserWindow, nativeTheme, session } from 'electron';
+import { app, autoUpdater, BrowserWindow, Menu, nativeTheme, session, Tray } from 'electron';
 import type { IpcMainInvokeEvent } from 'electron';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -11,8 +11,12 @@ import { AppUpdates } from './updates';
 const desktopUrl = app.isPackaged
   ? pathToFileURL(join(__dirname, '../../renderer/index.html')).href
   : 'http://127.0.0.1:5173/';
+const trayIcon = app.isPackaged
+  ? join(__dirname, '../../renderer/tray.ico')
+  : join(app.getAppPath(), 'public/tray.ico');
 
 let window: BrowserWindow | null = null;
+let quitting = false;
 
 function requireWorkspaceFrame(event: IpcMainInvokeEvent): void {
   const sender = event.senderFrame;
@@ -34,8 +38,15 @@ function applyTheme(theme: MailTheme): void {
   window?.setTitleBarOverlay(controls);
 }
 
-function createWindow(theme: MailTheme): void {
-  window = new BrowserWindow({
+function showWindow(): void {
+  if (!window) return;
+  if (window.isMinimized()) window.restore();
+  window.show();
+  window.focus();
+}
+
+function createWindow(theme: MailTheme, workspace: Workspace): void {
+  const workspaceWindow = new BrowserWindow({
     width: 1360,
     height: 860,
     minWidth: 740,
@@ -50,21 +61,45 @@ function createWindow(theme: MailTheme): void {
       nodeIntegration: false,
     },
   });
+  window = workspaceWindow;
 
-  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  window.webContents.on('will-frame-navigate', (event) => {
+  workspaceWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  workspaceWindow.webContents.on('will-frame-navigate', (event) => {
     if (event.isMainFrame || event.url !== 'about:srcdoc') event.preventDefault();
   });
-  window.webContents.on('will-redirect', (event) => event.preventDefault());
-  window.on('closed', () => { window = null; });
-  void window.loadURL(desktopUrl);
+  workspaceWindow.webContents.on('will-redirect', (event) => event.preventDefault());
+
+  let tray: Tray | null = null;
+  workspaceWindow.on('close', (event) => {
+    if (quitting || process.platform !== 'win32' || !workspace.getCloseToTray()) return;
+    if (!tray) {
+      tray = new Tray(trayIcon);
+      tray.setToolTip('MailManager');
+      tray.setContextMenu(Menu.buildFromTemplate([
+        { label: '打开 MailManager', click: showWindow },
+        { label: '退出 MailManager', click: () => app.quit() },
+      ]));
+      tray.on('click', showWindow);
+    }
+    event.preventDefault();
+    workspaceWindow.hide();
+  });
+  workspaceWindow.on('show', () => {
+    tray?.destroy();
+    tray = null;
+  });
+  workspaceWindow.on('session-end', () => { quitting = true; });
+  workspaceWindow.on('closed', () => {
+    tray?.destroy();
+    window = null;
+  });
+  void workspaceWindow.loadURL(desktopUrl);
 }
 
 if (app.requestSingleInstanceLock()) {
-  app.on('second-instance', () => {
-    if (window?.isMinimized()) window.restore();
-    window?.focus();
-  });
+  app.on('second-instance', showWindow);
+  app.on('before-quit', () => { quitting = true; });
+  autoUpdater.on('before-quit-for-update', () => { quitting = true; });
 
   app.whenReady().then(() => {
     session.defaultSession.setPermissionCheckHandler(() => false);
@@ -78,7 +113,7 @@ if (app.requestSingleInstanceLock()) {
     applyTheme(theme);
     const updates = new AppUpdates((state) => window?.webContents.send('workspace:update-state', state));
     registerIpc(workspace, new MailClient(workspace, () => window!), requireWorkspaceFrame, applyTheme, updates);
-    createWindow(theme);
+    createWindow(theme, workspace);
   });
 
   app.on('window-all-closed', () => app.quit());

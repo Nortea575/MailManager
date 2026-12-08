@@ -1,12 +1,12 @@
 import { app, safeStorage } from 'electron';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLOutputValue } from 'node:sqlite';
 import { inboxFolder, inboxFolderId } from '../shared/mail';
 import type {
-  MailAccount, MailConnection, MailFolder, MailSummary, MailTheme, MessageHeader,
-  OAuthProviderId, ProviderId, WorkspaceState,
+  MailAccount, MailConnection, MailFolder, MailReadingMode, MailSummary, MailTheme, MessageHeader,
+  MailStorageStats, OAuthProviderId, ProviderId, WorkspaceState,
 } from '../shared/mail';
 
 export interface StoredAccount extends MailAccount {
@@ -38,10 +38,12 @@ export function publicAccount({ id, provider, name, email, status, lastSyncAt, s
 
 export class Workspace {
   private readonly database: DatabaseSync;
+  private readonly databasePath: string;
 
   constructor(userData: string) {
     mkdirSync(userData, { recursive: true });
-    this.database = new DatabaseSync(join(userData, 'workspace.sqlite3'));
+    this.databasePath = join(userData, 'workspace.sqlite3');
+    this.database = new DatabaseSync(this.databasePath);
     this.database.exec(`
       PRAGMA foreign_keys = ON;
 
@@ -91,6 +93,16 @@ export class Workspace {
       ) STRICT;
 
       CREATE INDEX IF NOT EXISTS mail_headers_by_date ON mail_headers (folder_id, received_at DESC);
+
+      CREATE TEMP TABLE pending_headers (
+        account_id TEXT NOT NULL,
+        folder_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        received_at TEXT NOT NULL,
+        header TEXT NOT NULL,
+        PRIMARY KEY (account_id, folder_id, id)
+      ) STRICT, WITHOUT ROWID;
+
       DELETE FROM preferences WHERE key = 'previewEnabled';
     `);
 
@@ -115,6 +127,8 @@ export class Workspace {
     return {
       appVersion: app.getVersion(),
       theme: this.getTheme(),
+      readingMode: this.getPreference('plainTextReading') ? 'text' : 'html',
+      closeToTray: this.getCloseToTray(),
       credentialsAvailable,
       accounts: this.getAccounts().map(publicAccount),
       oauthConfigured: {
@@ -125,15 +139,23 @@ export class Workspace {
   }
 
   getTheme(): MailTheme {
-    return this.database.prepare("SELECT enabled FROM preferences WHERE key = 'lightTheme'").get()?.enabled === 1
-      ? 'light' : 'dark';
+    return this.getPreference('lightTheme') ? 'light' : 'dark';
   }
 
   setTheme(theme: MailTheme): void {
-    this.database.prepare(`
-      INSERT INTO preferences (key, enabled) VALUES ('lightTheme', ?)
-      ON CONFLICT (key) DO UPDATE SET enabled = excluded.enabled
-    `).run(Number(theme === 'light'));
+    this.setPreference('lightTheme', theme === 'light');
+  }
+
+  setReadingMode(mode: MailReadingMode): void {
+    this.setPreference('plainTextReading', mode === 'text');
+  }
+
+  getCloseToTray(): boolean {
+    return this.getPreference('closeToTray');
+  }
+
+  setCloseToTray(enabled: boolean): void {
+    this.setPreference('closeToTray', enabled);
   }
 
   getAccounts(): StoredAccount[] {
@@ -202,7 +224,7 @@ export class Workspace {
       const found = new Set(folders.map((folder) => folder.id));
       const upsert = this.database.prepare(`
         INSERT INTO mail_folders (account_id, id, descriptor) VALUES (?, ?, ?)
-        ON CONFLICT (account_id, id) DO UPDATE SET descriptor = excluded.descriptor
+        ON CONFLICT (account_id, id) DO UPDATE SET descriptor = json_patch(mail_folders.descriptor, excluded.descriptor)
       `);
       for (const folder of folders) upsert.run(id, folder.id, JSON.stringify(folder));
       const old = this.database.prepare('SELECT id FROM mail_folders WHERE account_id = ?').all(id);
@@ -216,21 +238,98 @@ export class Workspace {
     });
   }
 
-  replaceFolder(id: string, folderId: string, headers: MessageHeader[]): void {
-    const insert = this.database.prepare(
-      'INSERT INTO mail_headers (account_id, folder_id, id, received_at, header) VALUES (?, ?, ?, ?, ?)',
-    );
-    this.transaction(() => {
-      this.database.prepare('DELETE FROM mail_headers WHERE account_id = ? AND folder_id = ?').run(id, folderId);
-      for (const header of headers) {
-        insert.run(id, folderId, header.id, header.receivedAt, JSON.stringify(header));
-      }
-      const now = new Date().toISOString();
-      this.database.prepare('UPDATE mail_folders SET last_sync_at = ? WHERE account_id = ? AND id = ?').run(now, id, folderId);
-      this.database.prepare(
-        "UPDATE accounts SET status = 'ready', last_sync_at = ?, sync_error = NULL WHERE id = ?",
-      ).run(now, id);
-    });
+  async refreshFolder(
+    id: string,
+    folderId: string,
+    scan: (onBatch: (headers: MessageHeader[]) => void) => Promise<void>,
+  ): Promise<void> {
+    const insert = this.database.prepare(`
+      INSERT INTO pending_headers (account_id, folder_id, id, received_at, header) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (account_id, folder_id, id) DO UPDATE SET received_at = excluded.received_at, header = excluded.header
+    `);
+    try {
+      await scan((headers) => this.transaction(() => {
+        for (const header of headers) {
+          insert.run(id, folderId, header.id, header.receivedAt, JSON.stringify(header));
+        }
+      }));
+      this.transaction(() => {
+        this.database.prepare('DELETE FROM mail_headers WHERE account_id = ? AND folder_id = ?').run(id, folderId);
+        this.database.prepare(`
+          INSERT INTO mail_headers (account_id, folder_id, id, received_at, header)
+          SELECT account_id, folder_id, id, received_at, header FROM pending_headers
+          WHERE account_id = ? AND folder_id = ?
+        `).run(id, folderId);
+        this.database.prepare(`
+          UPDATE mail_folders SET last_sync_at = ?,
+            descriptor = json_set(json_remove(descriptor, '$.syncError'), '$.fullySynced', json('true'))
+          WHERE account_id = ? AND id = ?
+        `).run(new Date().toISOString(), id, folderId);
+      });
+    } finally {
+      this.database.prepare('DELETE FROM pending_headers WHERE account_id = ? AND folder_id = ?').run(id, folderId);
+    }
+  }
+
+  recordFolderFailure(id: string, folderId: string, error: string): void {
+    this.database.prepare(`
+      UPDATE mail_folders SET descriptor = json_set(descriptor, '$.syncError', ?)
+      WHERE account_id = ? AND id = ?
+    `).run(error, id, folderId);
+  }
+
+  completeSync(id: string): void {
+    const failed = this.getFolders(id).filter(({ syncError }) => syncError).map(({ name }) => name);
+    const error = failed.length ? '未同步以下文件夹：' + failed.join('、') + '。' : null;
+    this.database.prepare("UPDATE accounts SET status = 'ready', last_sync_at = ?, sync_error = ? WHERE id = ?")
+      .run(new Date().toISOString(), error, id);
+  }
+
+  getMailStorage(): MailStorageStats {
+    const rows = this.database.prepare(`
+      WITH messages AS (
+        SELECT h.account_id,
+          SUM(octet_length(h.header) + octet_length(h.account_id) + octet_length(h.folder_id)
+            + octet_length(h.id) + octet_length(h.received_at)) AS index_bytes,
+          MAX(json_extract(h.header, '$.size')) AS mail_bytes
+        FROM mail_headers h JOIN accounts a ON a.id = h.account_id
+        GROUP BY h.account_id, CASE WHEN a.provider = 'gmail' THEN '' ELSE h.folder_id END, h.id
+      ),
+      totals AS (
+        SELECT account_id, COUNT(*) AS indexed_messages, SUM(index_bytes) AS index_bytes, SUM(mail_bytes) AS mail_bytes
+        FROM messages GROUP BY account_id
+      )
+      SELECT a.id, a.name, a.email, COALESCE(t.indexed_messages, 0) AS indexed_messages,
+        COALESCE(t.index_bytes, 0) AS index_bytes,
+        CASE
+          WHEN t.mail_bytes IS NOT NULL THEN t.mail_bytes
+          WHEN t.indexed_messages IS NULL
+            AND EXISTS (SELECT 1 FROM mail_folders WHERE account_id = a.id)
+            AND NOT EXISTS (
+              SELECT 1 FROM mail_folders WHERE account_id = a.id
+              AND (COALESCE(json_extract(descriptor, '$.fullySynced'), 0) = 0
+                OR json_extract(descriptor, '$.syncError') IS NOT NULL)
+            )
+            THEN 0
+          ELSE NULL
+        END AS mail_bytes
+      FROM accounts a LEFT JOIN totals t ON t.account_id = a.id ORDER BY a.rowid
+    `).all();
+    const databaseBytes = statSync(this.databasePath).size +
+      (statSync(this.databasePath + '-wal', { throwIfNoEntry: false })?.size ?? 0);
+    return {
+      databaseBytes,
+      accounts: rows.map((row) => ({
+        accountId: row.id as string,
+        name: row.name as string,
+        email: row.email as string,
+        indexedMessages: row.indexed_messages as number,
+        localIndexBytes: row.index_bytes as number,
+        mailBytes: row.mail_bytes as number | null,
+        mailLimitBytes: null,
+        source: row.mail_bytes === null ? 'unknown' : 'indexed',
+      })),
+    };
   }
 
   getMessages(id: string | null, folderId = inboxFolderId): MailSummary[] {
@@ -297,6 +396,17 @@ export class Workspace {
 
   close(): void {
     this.database.close();
+  }
+
+  private getPreference(key: string): boolean {
+    return this.database.prepare('SELECT enabled FROM preferences WHERE key = ?').get(key)?.enabled === 1;
+  }
+
+  private setPreference(key: string, enabled: boolean): void {
+    this.database.prepare(`
+      INSERT INTO preferences (key, enabled) VALUES (?, ?)
+      ON CONFLICT (key) DO UPDATE SET enabled = excluded.enabled
+    `).run(key, Number(enabled));
   }
 
   private transaction(work: () => void): void {

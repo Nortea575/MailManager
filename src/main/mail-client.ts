@@ -3,17 +3,18 @@ import type { BrowserWindow, OpenDialogOptions } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { stat, writeFile } from 'node:fs/promises';
 import { basename } from 'node:path';
-import sanitizeHtml from 'sanitize-html';
-import { attachmentLimit, inboxDays, inboxFolderId, inboxLimit, searchLimit } from '../shared/mail';
+import { convert } from 'html-to-text';
+import { attachmentLimit, inboxFolderId, searchLimit } from '../shared/mail';
 import type {
   AddAccountInput, MailAccount, MailDetail, MailFolder, MailSearchInput, MailSearchResult, MailSummary,
-  OAuthClientInput, OAuthProviderId, PickedAttachment, SearchCoverage, SendMailInput,
+  MailStorageStats, OAuthClientInput, OAuthProviderId, PickedAttachment, SearchCoverage, SendMailInput,
 } from '../shared/mail';
 import { MailError } from './adapter';
 import type { ImapCredential, MailAdapter, OAuthClientConfiguration, OutgoingMail } from './adapter';
 import { createImapAdapter, getImapPreset } from './adapters/imap';
 import { createGmailAdapter } from './adapters/gmail';
 import { acquireAccess, authorize } from './adapters/oauth';
+import { formatMailHtml } from './mail-html';
 import { publicAccount, oauthStorageKey } from './workspace';
 import type { Workspace, StoredAccount } from './workspace';
 import { emailAddress, passwordField } from './validation';
@@ -146,19 +147,53 @@ export class MailClient {
     return this.workspace.getMessages(id, folderId);
   }
 
-  syncAccount(id: string, folderId = inboxFolderId): Promise<MailAccount> {
+  syncAccount(id: string, folderId?: string): Promise<MailAccount> {
     return this.withAccount(id, async (account) => {
       const adapter = await this.adapter(account);
       const folders = await adapter.listFolders();
       this.workspace.rememberFolders(id, folders);
-      const folder = this.folder(id, folderId);
-      const since = new Date(Date.now() - inboxDays * 86_400_000);
-      const headers = folder.id === inboxFolderId
-        ? await adapter.listInbox(since, inboxLimit)
-        : await adapter.listFolder(folder, since, inboxLimit);
-      this.workspace.replaceFolder(id, folderId, headers);
+      const targets = folderId === undefined ? folders : folders.filter((folder) => folder.id === folderId);
+      if (targets.length === 0) throw new MailError('missing', '没有可同步的文件夹。');
+      const failures: MailError[] = [];
+      for (const folder of targets) {
+        try {
+          await this.workspace.refreshFolder(id, folder.id, (onBatch) => adapter.scanFolder(folder, onBatch));
+        } catch (error) {
+          if (!(error instanceof MailError)) throw error;
+          this.workspace.recordFolderFailure(id, folder.id, error.message);
+          failures.push(error);
+        }
+      }
+      if (failures.length === targets.length) {
+        throw failures.find(({ code }) => code === 'auth') ?? failures[0];
+      }
+      this.workspace.completeSync(id);
       return publicAccount(this.account(id));
     });
+  }
+
+  async getMailStorage(): Promise<MailStorageStats> {
+    const quotas = new Map<string, { usedBytes: number; limitBytes?: number }>();
+    await Promise.all(this.workspace.getAccounts().map(({ id }) => this.queue(id, async () => {
+      const account = this.workspace.getAccount(id);
+      if (!account) return;
+      try {
+        const quota = await (await this.adapter(account)).getStorageQuota?.();
+        if (quota) quotas.set(id, quota);
+      } catch (error) {
+        if (!(error instanceof MailError)) throw error;
+      }
+    })));
+    const stats = this.workspace.getMailStorage();
+    return {
+      databaseBytes: stats.databaseBytes,
+      accounts: stats.accounts.map((account) => {
+        const quota = quotas.get(account.accountId);
+        return quota ? {
+          ...account, mailBytes: quota.usedBytes, mailLimitBytes: quota.limitBytes ?? null, source: 'quota',
+        } : account;
+      }),
+    };
   }
 
   async searchMail(input: MailSearchInput): Promise<MailSearchResult> {
@@ -238,16 +273,17 @@ export class MailClient {
     return this.withAccount(id, async (account) => {
       const message = this.message(id, folderId, messageId);
       const adapter = await this.adapter(account);
-      const body = await adapter.readMessage(messageId, folderId);
-      const html = body.html && sanitizeHtml(body.html, {
-        allowedTags: [
-          'p', 'div', 'span', 'br', 'hr', 'b', 'em', 'i', 'u', 's', 'strong', 'blockquote',
-          'pre', 'code', 'ol', 'ul', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table',
-          'caption', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'sup', 'sub',
+      const body = await adapter.readMessage(messageId, folderId, formatMailHtml);
+      const text = body.text || (body.html ? convert(body.html, {
+        wordwrap: false,
+        limits: { maxInputLength: attachmentLimit },
+        selectors: [
+          { selector: 'style', format: 'skip' },
+          { selector: 'img', format: 'skip' },
+          { selector: 'a', options: { ignoreHref: true } },
         ],
-        allowedAttributes: { td: ['rowspan', 'colspan'], th: ['rowspan', 'colspan', 'scope'] },
-      });
-      return { ...body, html: html || undefined, message };
+      }) : '');
+      return { ...body, text, message };
     });
   }
 

@@ -1,7 +1,7 @@
 import { DownloadSimpleIcon, FileTextIcon, PaperclipIcon } from '@phosphor-icons/react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
-import type { MailAttachment, MailDetail, MailTheme } from '../shared/mail';
+import type { MailAttachment, MailDetail, MailReadingMode } from '../shared/mail';
 import { fileSize, mailError, mailRequest } from './mail-ui';
 
 const date = new Intl.DateTimeFormat('zh-CN', {
@@ -9,24 +9,57 @@ const date = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
 
-const emailDocument = (theme: MailTheme) => `<!doctype html><meta charset="utf-8">
+const emailDocument = `<!doctype html><html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
 <style>
-:root{color-scheme:${theme}}
-body{margin:0;color:${theme === 'light' ? '#30352f' : '#c3c7cb'};background:${theme === 'light' ? '#fdfdfb' : '#0f1011'};font:14px/1.8 system-ui,sans-serif;overflow-wrap:anywhere}
-img,table{max-width:100%}a{color:${theme === 'light' ? '#465600' : '#d9fb06'};pointer-events:none}pre{white-space:pre-wrap}
-</style>`;
+html,body{height:auto!important;min-height:0!important}
+:root{color-scheme:light;overflow:hidden!important}
+body{display:flow-root!important;margin:0;padding:12px 14px;color:#30352f;background:#fff;font:14px/1.8 system-ui,sans-serif;overflow-wrap:anywhere}
+img,table{max-width:100%!important}
+img{object-fit:contain}
+a{color:#465600}
+pre{white-space:pre-wrap}
+</style></head><body>`;
 
-export function RealMessage({ detail, headingRef, theme, onConnectionIssue }: {
+function FormattedMessage({ html }: { html: string }) {
+  const observer = useRef<ResizeObserver | null>(null);
+
+  useEffect(() => () => observer.current?.disconnect(), []);
+
+  return <iframe className="html-message" title="邮件正文" sandbox="allow-same-origin" referrerPolicy="no-referrer"
+    srcDoc={emailDocument + html + '</body></html>'} onLoad={({ currentTarget: frame }) => {
+      observer.current?.disconnect();
+      const body = frame.contentDocument?.body;
+      if (!body) return;
+      observer.current = new ResizeObserver(() => {
+        const marginBottom = Number.parseFloat(getComputedStyle(body).marginBottom);
+        frame.style.height = `${Math.ceil(body.getBoundingClientRect().bottom + marginBottom)}px`;
+      });
+      observer.current.observe(body, { box: 'border-box' });
+    }} />;
+}
+
+function MessageBody({ html, text, readingMode }: Pick<MailDetail, 'html' | 'text'> & { readingMode: MailReadingMode }) {
+  const [formatted, setFormatted] = useState(readingMode === 'html');
+
+  return <>
+    {html && text && <button type="button" className="quiet-button body-display"
+      onClick={() => setFormatted(!formatted)}>{formatted ? '查看纯文本' : '查看格式化正文'}</button>}
+    {html && (formatted || !text) ? <FormattedMessage html={html} />
+      : text ? <p className="message-body plain-message">{text}</p>
+      : <p className="message-body">此邮件没有正文。</p>}
+  </>;
+}
+
+export function RealMessage({ detail, headingRef, readingMode, onConnectionIssue }: {
   detail: MailDetail;
   headingRef: RefObject<HTMLHeadingElement | null>;
-  theme: MailTheme;
+  readingMode: MailReadingMode;
   onConnectionIssue: (accountId: string, cause: unknown) => void;
 }) {
   const { message } = detail;
   const sender = message.sender.name || message.sender.address || '未知发件人';
   const [savingAttachment, setSavingAttachment] = useState<string>();
-  const [formatted, setFormatted] = useState(!detail.text);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
@@ -64,11 +97,7 @@ export function RealMessage({ detail, headingRef, theme, onConnectionIssue }: {
         </div>
         <time dateTime={message.receivedAt}>{date.format(new Date(message.receivedAt))}</time>
       </div>
-      {detail.html && detail.text && <button type="button" className="quiet-button body-display"
-        onClick={() => setFormatted(!formatted)}>{formatted ? '查看纯文本' : '查看格式化正文'}</button>}
-      {detail.html && formatted ? (
-        <iframe className="html-message" title="邮件正文" sandbox="" referrerPolicy="no-referrer" srcDoc={emailDocument(theme) + detail.html} />
-      ) : detail.text ? <p className="message-body plain-message">{detail.text}</p> : <p className="message-body">此邮件没有正文。</p>}
+      <MessageBody key={readingMode} html={detail.html} text={detail.text} readingMode={readingMode} />
       {!!detail.attachments.length && (
         <section className="attachment" aria-labelledby="attachment-title">
           <h3 id="attachment-title"><PaperclipIcon size={16} aria-hidden="true" />附件 <span>{detail.attachments.length}</span></h3>

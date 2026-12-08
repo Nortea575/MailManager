@@ -13,6 +13,8 @@ const mailManager: MailBridge = {
   verifyDotRemote: (target) => ipcRenderer.invoke('dot:remote-verify', target),
   manageDotRemote: (action) => ipcRenderer.invoke('dot:remote-operate', action),
   setTheme: (theme) => ipcRenderer.invoke('workspace:set-theme', theme),
+  setReadingMode: (mode) => ipcRenderer.invoke('workspace:set-reading-mode', mode),
+  setCloseToTray: (enabled) => ipcRenderer.invoke('workspace:set-close-to-tray', enabled),
   getUpdateState: () => ipcRenderer.invoke('workspace:get-update-state'),
   onUpdateState: (listener) => {
     const receive = (_event: import('electron').IpcRendererEvent, state: AppUpdateInfo) => listener(state);
@@ -30,6 +32,7 @@ const mailManager: MailBridge = {
   getFolders: (id) => ipcRenderer.invoke('mail:folders', id),
   getMessages: (id, folderId) => ipcRenderer.invoke('mail:list', id, folderId),
   syncAccount: (id, folderId) => ipcRenderer.invoke('mail:sync', id, folderId),
+  getMailStorage: () => ipcRenderer.invoke('mail:storage'),
   getMessage: (id, messageId, folderId) => ipcRenderer.invoke('mail:read', id, messageId, folderId),
   saveAttachment: (id, messageId, attachmentId, folderId) => ipcRenderer.invoke('mail:save-attachment', id, messageId, attachmentId, folderId),
   searchMail: (input) => ipcRenderer.invoke('mail:search', input),

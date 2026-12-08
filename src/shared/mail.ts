@@ -5,14 +5,13 @@ export type OAuthProviderId = 'outlook' | 'gmail';
 export type MailErrorCode = 'auth' | 'network' | 'config' | 'invalid' | 'missing' | 'send' | 'storage';
 export type MailResult<T> = { ok: true; value: T } | { ok: false; code: MailErrorCode; error: string };
 
-export const inboxDays = 30;
-export const inboxLimit = 300;
 export const attachmentLimit = 20 * 1024 * 1024;
 
 export const inboxFolderId = 'INBOX';
 export const searchLimit = 100;
 
 export type MailTheme = 'light' | 'dark';
+export type MailReadingMode = 'html' | 'text';
 
 export interface MailFolder {
   id: string;
@@ -21,6 +20,8 @@ export interface MailFolder {
   canMoveFrom: boolean;
   canMoveTo: boolean;
   lastSyncAt?: string | null;
+  fullySynced?: boolean;
+  syncError?: string;
 }
 
 export const inboxFolder: MailFolder = {
@@ -77,6 +78,22 @@ export interface MailAccount {
   syncError: string | null;
 }
 
+export interface MailStorageAccountStats {
+  accountId: string;
+  name: string;
+  email: string;
+  indexedMessages: number;
+  localIndexBytes: number;
+  mailBytes: number | null;
+  mailLimitBytes: number | null;
+  source: 'quota' | 'indexed' | 'unknown';
+}
+
+export interface MailStorageStats {
+  databaseBytes: number;
+  accounts: MailStorageAccountStats[];
+}
+
 export interface AddAccountInput {
   provider: ProviderId;
   name: string;
@@ -107,6 +124,7 @@ export interface MessageHeader {
   folder: string;
   folderId: string;
   preview?: string;
+  size?: number;
 }
 
 export interface MailSummary extends MessageHeader {
@@ -165,6 +183,8 @@ export type AppUpdateInfo = {
 export interface WorkspaceState {
   appVersion: string;
   theme: MailTheme;
+  readingMode: MailReadingMode;
+  closeToTray: boolean;
   credentialsAvailable: boolean;
   accounts: MailAccount[];
   oauthConfigured: Record<OAuthProviderId, boolean>;
@@ -181,6 +201,8 @@ export interface MailBridge {
   manageDotRemote(action: DotRemoteAction): Promise<MailResult<DotRemoteState>>;
   getWorkspace(): Promise<WorkspaceState>;
   setTheme(theme: MailTheme): Promise<MailResult<null>>;
+  setReadingMode(mode: MailReadingMode): Promise<MailResult<null>>;
+  setCloseToTray(enabled: boolean): Promise<MailResult<null>>;
   getUpdateState(): Promise<AppUpdateInfo>;
   onUpdateState(listener: (state: AppUpdateInfo) => void): () => void;
   checkForUpdates(): Promise<MailResult<null>>;
@@ -193,6 +215,7 @@ export interface MailBridge {
   setOAuthClient(input: OAuthClientInput): Promise<MailResult<null>>;
   getMessages(accountId: string | null, folderId?: string): Promise<MailResult<MailSummary[]>>;
   syncAccount(accountId: string, folderId?: string): Promise<MailResult<MailAccount>>;
+  getMailStorage(): Promise<MailResult<MailStorageStats>>;
   getMessage(accountId: string, messageId: string, folderId?: string): Promise<MailResult<MailDetail>>;
   saveAttachment(accountId: string, messageId: string, attachmentId: string, folderId?: string): Promise<MailResult<boolean>>;
   getFolders(accountId: string): Promise<MailResult<MailFolder[]>>;

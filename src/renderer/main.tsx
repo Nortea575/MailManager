@@ -25,7 +25,7 @@ import {
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { inboxDays, inboxFolder, inboxFolderId, inboxLimit, searchLimit } from '../shared/mail';
+import { inboxFolder, inboxFolderId, searchLimit } from '../shared/mail';
 import type {
   MailAccount, MailBridge, MailDetail, MailFolder, MailSearchInput, MailSearchResult, MailSummary, MailTheme, OAuthProviderId, WorkspaceState,
 } from '../shared/mail';
@@ -57,6 +57,7 @@ const folderIcons = {
 };
 
 const detailBreakpoint = '(max-width: 1099px)';
+const messagePageSize = 200;
 const shortTime = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
   hour: '2-digit',
@@ -134,6 +135,7 @@ function App() {
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
   const [selectedId, setSelectedId] = useState('');
+  const [visibleCount, setVisibleCount] = useState(messagePageSize);
   const [mobileDetail, setMobileDetail] = useState(false);
   const [returningToList, setReturningToList] = useState(false);
   const [compactLayout, setCompactLayout] = useState(() => window.matchMedia(detailBreakpoint).matches);
@@ -148,7 +150,7 @@ function App() {
   const [inboxRefresh, setInboxRefresh] = useState(0);
   const [detailRefresh, setDetailRefresh] = useState(0);
   const [detail, setDetail] = useState<{ key: string; value?: MailDetail; error?: string } | null>(null);
-  const [syncing, setSyncing] = useState<{ accountId: string; folderId: string }[]>([]);
+  const [syncing, setSyncing] = useState<{ accountId: string; folderId?: string }[]>([]);
   const inFlightSyncs = useRef(new Set<string>());
   const searchRef = useRef<HTMLInputElement>(null);
   const menuRef = useRef<HTMLButtonElement>(null);
@@ -207,7 +209,9 @@ function App() {
   });
   const unreadCount = matches.filter((row) => row.unread).length;
   const rows = online ? matches : matches.filter((row) => readFilter === 'all' || row.unread === (readFilter === 'unread'));
-  const selected = rows.find((row) => row.key === selectedId) ?? rows[0];
+  const selectedIndex = rows.findIndex((row) => row.key === selectedId);
+  const selected = rows[selectedIndex] ?? rows[0];
+  const visibleRows = rows.slice(0, Math.max(visibleCount, selectedIndex + 1));
   const selectedMessage = selected?.message;
   const liveSelection = !compactLayout || mobileDetail ? selectedMessage : undefined;
   const detailKey = liveSelection ? selected.key : undefined;
@@ -225,11 +229,21 @@ function App() {
   const CurrentFolderIcon = folderIcons[selectedSource?.kind ?? (selectedMessage?.folderId === inboxFolderId ? 'inbox' : 'custom')];
   const compactReaderOpen = mobileDetail && selected !== undefined;
   const inboxUnreadCount = (currentInbox?.rows ?? []).filter((row) => row.unread && row.folderId === inboxFolderId).length;
-  const syncBusy = syncing.some((item) => item.folderId === realFolderId && syncTargets.some(({ id }) => id === item.accountId));
-  const syncName = realFolderId === inboxFolderId ? '同步收件箱' : '同步文件夹';
-  const unavailable = syncTargets.filter((item) => item.status !== 'ready' || item.syncError);
-  const notChecked = syncTargets.filter((item) => realFolderId === inboxFolderId && !item.lastSyncAt && !unavailable.includes(item)
-    && !syncing.some((request) => request.accountId === item.id && request.folderId === inboxFolderId));
+  const scopedSyncs = syncing.filter((request) => syncTargets.some(({ id }) => id === request.accountId));
+  const fullSyncBusy = scopedSyncs.some(({ folderId }) => folderId === undefined);
+  const syncBusy = fullSyncBusy || scopedSyncs.some(({ folderId }) => folderId === realFolderId);
+  const syncProgress = fullSyncBusy ? '正在同步全部邮件' : `正在同步${currentFolder}`;
+  const coverage = syncTargets.map((item) => {
+    const folder = accountFolders[item.id]?.items.find(({ id }) => id === realFolderId);
+    const lastSyncAt = folder?.lastSyncAt === undefined && realFolderId === inboxFolderId
+      ? item.lastSyncAt : folder?.lastSyncAt;
+    return { item, folder, lastSyncAt, error: item.syncError || folder?.syncError };
+  });
+  const unavailable = coverage.filter(({ item }) => item.status !== 'ready');
+  const incomplete = coverage.filter(({ item, error }) => item.status === 'ready' && error);
+  const unverified = coverage.filter(({ item, folder, lastSyncAt }) => item.status === 'ready' && folder && lastSyncAt && !folder.fullySynced);
+  const notChecked = coverage.filter(({ item, lastSyncAt, error }) => item.status === 'ready' && !lastSyncAt && !error
+    && !scopedSyncs.some((request) => request.accountId === item.id && (request.folderId === undefined || request.folderId === realFolderId)));
   const emptyAccountAction = <button type="button" className="primary-button" onClick={() => setAccountDialog('providers')}>
     <PlusIcon size={16} aria-hidden="true" />添加账号
   </button>;
@@ -275,9 +289,10 @@ function App() {
   }, [theme]);
 
   useEffect(() => {
-    if (activeAccount && !currentFolders) loadFolders(activeAccount.id);
-    if (detailAccountId && !detailFolders) loadFolders(detailAccountId);
-  }, [activeAccount, currentFolders, detailAccountId, detailFolders, loadFolders]);
+    for (const { id } of workspace?.accounts ?? []) {
+      if (!accountFolders[id]) loadFolders(id);
+    }
+  }, [workspace?.accounts, accountFolders, loadFolders]);
 
   useEffect(() => {
     function focusSearch(event: KeyboardEvent) {
@@ -344,6 +359,7 @@ function App() {
   }, [detailKey, detailAccountId, detailMessageId, detailFolderId, detailRefresh, recordConnectionIssue]);
 
   function resetList() {
+    setVisibleCount(messagePageSize);
     setSelectedId('');
     setMobileDetail(false);
     setReturningToList(false);
@@ -431,26 +447,37 @@ function App() {
     requestAnimationFrame(() => selectedRowRef.current?.focus());
   }
 
-  async function syncAccount(item: MailAccount, folderId = inboxFolderId) {
-    const key = JSON.stringify([item.id, folderId]);
-    if (inFlightSyncs.current.has(key)) return;
+  function showMoreMessages() {
+    const firstNewRow = visibleRows.length;
+    setVisibleCount(firstNewRow + messagePageSize);
+    requestAnimationFrame(() => {
+      listRef.current?.querySelector('.messages')?.children[firstNewRow]?.querySelector('button')?.focus();
+    });
+  }
+
+  async function syncAccount(item: MailAccount, folderId?: string) {
+    const fullKey = JSON.stringify([item.id, null]);
+    const key = JSON.stringify([item.id, folderId ?? null]);
+    if (inFlightSyncs.current.has(fullKey) || inFlightSyncs.current.has(key)) return;
     inFlightSyncs.current.add(key);
     setSyncing((current) => [...current, { accountId: item.id, folderId }]);
     setNotice('');
     try {
-      const result = await window.mailManager.syncAccount(item.id, folderId);
+      const result = await (folderId === undefined
+        ? window.mailManager.syncAccount(item.id)
+        : window.mailManager.syncAccount(item.id, folderId));
       let updated: MailAccount | undefined;
       if (result.ok) {
         updated = result.value;
       } else {
         const current = await window.mailManager.getWorkspace();
         const stored = current.accounts.find(({ id }) => id === item.id);
-        if (stored) updated = { ...stored, status: result.code === 'auth' ? 'reauthorize' : 'offline', syncError: result.error };
+        if (stored) updated = { ...stored, syncError: result.error };
       }
       if (updated) updateSyncStatus(updated);
       loadFolders(item.id);
     } catch (cause) {
-      updateSyncStatus({ ...item, status: 'offline', syncError: mailError(cause, '无法同步文件夹，请重试。') });
+      updateSyncStatus({ ...item, syncError: mailError(cause, '无法完成同步，请重试。') });
     } finally {
       inFlightSyncs.current.delete(key);
       setSyncing((current) => current.filter((request) => request.accountId !== item.id || request.folderId !== folderId));
@@ -521,7 +548,9 @@ function App() {
       : current);
     setInboxRefresh((current) => current + 1);
     if (!staysInFolder || (action === 'read' && readFilter !== 'all')) {
-      resetList();
+      setSelectedId(rows[selectedIndex + 1]?.key ?? rows[selectedIndex - 1]?.key ?? '');
+      setMobileDetail(false);
+      setReturningToList(false);
       setNotice(action === 'archive' ? '邮件已归档。' : action === 'move' ? `邮件已移动到 ${target?.name}。`
         : message.unread ? '邮件已标为已读。' : '邮件已标为未读。');
     }
@@ -605,15 +634,22 @@ function App() {
                     <StackIcon size={18} aria-hidden="true" /><span className="navigation-name">所有账号</span>
                   </button>
                 )}
-                {workspace.accounts.map((item) => (
-                  <button className="account-row real-account-row" type="button" key={item.id} aria-pressed={account === item.id}
-                    title={item.email + ' · ' + accountStatuses[item.status]} onClick={() => chooseAccount(item.id)}>
-                    <ProviderMark provider={item.provider} />
-                    <span className="account-name"><span>{item.name}</span><small>{item.email}</small></span>
-                    <span className="connection-dot" data-status={syncing.some((request) => request.accountId === item.id) ? 'syncing' : item.status}
-                      aria-label={syncing.some((request) => request.accountId === item.id) ? '正在同步' : accountStatuses[item.status]} />
-                  </button>
-                ))}
+                {workspace.accounts.map((item) => {
+                  const status = syncing.some((request) => request.accountId === item.id) ? 'syncing'
+                    : item.status === 'ready' && item.syncError ? 'incomplete' : item.status;
+                  const statusLabel = status === 'syncing' ? '正在同步' : status === 'incomplete' ? '同步不完整' : accountStatuses[status];
+                  return (
+                    <button className="account-row real-account-row" type="button" key={item.id} aria-pressed={account === item.id}
+                      title={item.email + ' · ' + statusLabel} onClick={() => chooseAccount(item.id)}>
+                      <ProviderMark provider={item.provider} />
+                      <span className="account-name">
+                        <span>{item.name}</span>
+                        <small>{item.email}</small>
+                        {status !== 'ready' && <small className="connection-status" data-status={status}>{statusLabel}</small>}
+                      </span>
+                    </button>
+                  );
+                })}
                 {!hasRealAccounts && <p className="sidebar-empty">暂无邮箱账号</p>}
               </div>
             </nav>
@@ -625,10 +661,10 @@ function App() {
             <div className="list-title-row">
               <h1 id="list-title">{online ? '邮箱搜索结果' : searched ? '本机搜索结果' : currentFolder}</h1>
               {hasRealAccounts && !online && (
-                <button type="button" className="icon-button sync-button" aria-label={syncName}
-                  title={syncBusy ? '正在同步' : syncName} disabled={syncBusy} aria-busy={syncBusy || undefined}
-                  onClick={() => syncTargets.forEach((item) => void syncAccount(item, realFolderId))}>
-                  <ArrowsClockwiseIcon size={19} aria-hidden="true" />
+                <button type="button" className="quiet-button sync-button" disabled={fullSyncBusy} aria-busy={fullSyncBusy || undefined}
+                  title={activeAccount ? '同步当前账号的所有可访问文件夹' : '同步所有账号的可访问文件夹'}
+                  onClick={() => syncTargets.forEach((item) => void syncAccount(item))}>
+                  <ArrowsClockwiseIcon size={16} aria-hidden="true" />同步全部邮件
                 </button>
               )}
             </div>
@@ -637,14 +673,14 @@ function App() {
                 <p className="list-scope" role="status">
                   <span>{(searched || online) && (!online || online.input.folderId) ? currentFolder + ' · ' : ''}{accountScope}</span>
                   {online?.state === 'loading' ? ' · 正在联系邮箱' : online?.state === 'failed' ? ' · 搜索失败' : <span> · {rows.length} 封邮件</span>}
-                  {!online && syncBusy && <span> · 正在同步</span>}
+                  {!online && syncBusy && <span> · {syncProgress}</span>}
                 </p>
                 {online
                   ? <p className="local-scope">邮箱服务器 · {online.input.folderId ? currentFolder : '常用文件夹 · 跳过垃圾邮件和废纸篓'} · 每账号最多 {searchLimit} 封</p>
-                  : <p className="local-scope">本机已同步 · 每账号近 {inboxDays} 天，最多 {inboxLimit} 封</p>}
+                  : <p className="local-scope">本机邮件索引</p>}
                 {activeAccount && !online && <AccountStatus account={{ ...activeAccount,
-                  lastSyncAt: currentFolderMeta?.lastSyncAt === undefined && realFolderId === inboxFolderId
-                    ? activeAccount.lastSyncAt : currentFolderMeta?.lastSyncAt ?? null,
+                  lastSyncAt: coverage[0].lastSyncAt ?? null,
+                  syncError: activeAccount.status === 'ready' ? null : activeAccount.syncError,
                 }} />}
                 <div className="filter-toolbar">
                   <div className="read-filter" role="group" aria-label="按已读状态筛选">
@@ -699,19 +735,27 @@ function App() {
           </header>
           {notice && <p className="workspace-notice" role="status">{notice}</p>}
           {!online && !!unavailable.length && <p className="workspace-error" role="status">
-            当前未能检查 {unavailable.map((item) => item.name + '（' + item.email + '）').join('、')}。
-            {unavailable.some(({ lastSyncAt }) => lastSyncAt) && '结果包含此前同步的缓存。'}
+            当前未能检查 {unavailable.map(({ item }) => item.name + '（' + item.email + '）').join('、')}。
+            {unavailable.some(({ lastSyncAt }) => lastSyncAt) && '结果包含此前同步的索引。'}
           </p>}
-          {!online && !!notChecked.length && <p className="workspace-notice" role="status">尚未同步 {notChecked.map((item) => item.name + '（' + item.email + '）').join('、')}。</p>}
+          {!online && !!incomplete.length && <p className="workspace-error" role="status">
+            同步未覆盖全部目标文件夹。{incomplete.map(({ item, error }) => `${item.name}（${item.email}）：${error}`).join('；')}
+          </p>}
+          {!online && !!notChecked.length && <p className="workspace-notice" role="status">
+            尚未同步当前文件夹：{notChecked.map(({ item }) => item.name + '（' + item.email + '）').join('、')}。
+          </p>}
+          {!online && !!unverified.length && <p className="workspace-notice" role="status">
+            当前文件夹含旧索引：{unverified.map(({ item }) => item.name).join('、')}。同步全部邮件可补齐索引。
+          </p>}
           {!online && currentInbox?.error && <p className="workspace-error" role="alert">{currentInbox.error}
             <button type="button" className="quiet-button" onClick={() => setInboxRefresh((current) => current + 1)}>重试</button>
           </p>}
           <div className="list-scroll" ref={listRef}>
             <div className="mail-list-content" key={listViewKey}>
               {onlineResults && <SearchCoveragePanel coverage={onlineResults.coverage} accounts={realAccounts} hasResults={rows.length > 0} />}
-              {rows.length > 0 ? (
+              {rows.length > 0 ? <>
                 <ul className="messages" aria-label="邮件">
-                  {rows.map((row) => {
+                  {visibleRows.map((row) => {
                     const isSelected = selected?.key === row.key;
                     const date = new Date(row.receivedAt);
                     return (
@@ -740,7 +784,11 @@ function App() {
                     );
                   })}
                 </ul>
-              ) : online?.state === 'loading' ? (
+                {visibleRows.length < rows.length && <div className="list-load-more">
+                  <span>已显示 {visibleRows.length} / {rows.length} 封</span>
+                  <button type="button" className="quiet-button" onClick={showMoreMessages}>加载更多</button>
+                </div>}
+              </> : online?.state === 'loading' ? (
                 <div className="loading-rows" role="status" aria-label="正在搜索邮箱"><span /><span /><span /></div>
               ) : online?.state === 'failed' ? (
                 <EmptyState title="无法搜索邮箱"
@@ -757,8 +805,8 @@ function App() {
                 <EmptyState title="连接你的第一个邮箱" action={emptyAccountAction}>
                   添加邮箱后，即可在同一处收取、阅读和回复邮件。
                 </EmptyState>
-              ) : currentInbox?.error || unavailable.length > 0 || notChecked.length > 0 || syncBusy ? (
-                <EmptyState title={syncBusy ? `正在同步${currentFolder}` : '暂无已同步的邮件'}>
+              ) : currentInbox?.error || unavailable.length > 0 || incomplete.length > 0 || notChecked.length > 0 || syncBusy ? (
+                <EmptyState title={syncBusy ? syncProgress : '暂无已同步的邮件'}>
                   {syncBusy ? '同步完成后会在这里显示邮件。' : '同步后可以查看当前范围内的邮件。'}
                 </EmptyState>
               ) : searched ? (
@@ -806,7 +854,8 @@ function App() {
             onResult={applyMessageAction} onConnectionIssue={recordConnectionIssue} />}
           <div className="reading-scroll" key={selected?.key} data-message-ready={Boolean(liveDetail)}>
             {liveDetail ? (
-              <RealMessage detail={liveDetail} headingRef={detailRef} theme={theme} onConnectionIssue={recordConnectionIssue} />
+              <RealMessage detail={liveDetail} headingRef={detailRef} readingMode={workspace?.readingMode ?? 'html'}
+                onConnectionIssue={recordConnectionIssue} />
             ) : detailState?.error ? (
               <EmptyState title="无法打开邮件" action={<button type="button" className="quiet-button" onClick={() => setDetailRefresh((current) => current + 1)}>重试</button>}>
                 {detailState.error}
@@ -819,8 +868,10 @@ function App() {
           </div>
         </section>
       </main>
-      {preferencesOpen && <PreferencesDialog theme={theme} appVersion={workspace?.appVersion} accounts={workspace?.accounts ?? []}
-        onChange={changeTheme} onClose={closePreferences} />}
+      {preferencesOpen && <PreferencesDialog theme={theme} workspace={workspace} onThemeChange={changeTheme}
+        onReadingModeChange={(readingMode) => setWorkspace((current) => current && { ...current, readingMode })}
+        onCloseToTrayChange={(closeToTray) => setWorkspace((current) => current && { ...current, closeToTray })}
+        onClose={closePreferences} />}
       {accountDialog && workspace && <AccountDialog workspace={workspace} initialPage={accountDialog} onClose={() => setAccountDialog(null)}
         onUpdate={updateAccount} onConnect={connectAccount} onRemove={removeAccount} onConfigure={configureOAuth} />}
       {compose && workspace && <ComposeDialog accounts={workspace.accounts} selectedAccount={account} reply={compose.reply}
