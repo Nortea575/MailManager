@@ -1,13 +1,11 @@
-import { ArrowsClockwiseIcon, DownloadSimpleIcon, MoonIcon, SunIcon } from '@phosphor-icons/react';
+import { ArrowsClockwiseIcon, DownloadSimpleIcon } from '@phosphor-icons/react';
 import { useEffect, useState } from 'react';
-import type { AppUpdateInfo, MailReadingMode, MailResult, MailTheme, WorkspaceState } from '../shared/mail';
+import type { AppUpdateInfo, MailReadingMode, MailResult, WorkspaceState } from '../shared/mail';
 import { MailStorageSettings } from './mail-storage-settings';
 import { MailDialog, mailError, mailRequest } from './mail-ui';
 
-export function PreferencesDialog({ theme, workspace, onThemeChange, onReadingModeChange, onCloseToTrayChange, onClose }: {
-  theme: MailTheme;
+export function PreferencesDialog({ workspace, onReadingModeChange, onCloseToTrayChange, onClose }: {
   workspace: WorkspaceState | null;
-  onThemeChange: (theme: MailTheme) => void;
   onReadingModeChange: (mode: MailReadingMode) => void;
   onCloseToTrayChange: (enabled: boolean) => void;
   onClose: () => void;
@@ -72,23 +70,8 @@ export function PreferencesDialog({ theme, workspace, onThemeChange, onReadingMo
   return (
     <MailDialog title={title} busy={pending} onClose={onClose}>
       {page === 'settings' && <div className="dialog-body">
-        <h3 className="preferences-label">外观</h3>
-        <div className="theme-options" role="group" aria-label="主题">
-          <button type="button" className="theme-option" aria-pressed={theme === 'light'}
-            disabled={pending} onClick={() => {
-              if (theme !== 'light') void savePreference('light', window.mailManager.setTheme, onThemeChange, '无法保存主题，请重试。');
-            }}>
-            <SunIcon size={22} aria-hidden="true" />白昼
-          </button>
-          <button type="button" className="theme-option" aria-pressed={theme === 'dark'}
-            disabled={pending} onClick={() => {
-              if (theme !== 'dark') void savePreference('dark', window.mailManager.setTheme, onThemeChange, '无法保存主题，请重试。');
-            }}>
-            <MoonIcon size={22} aria-hidden="true" />黑夜
-          </button>
-        </div>
         {workspace && <>
-          <div className="preferences-section preferences-row">
+          <div className="preferences-row">
             <label className="preferences-label" htmlFor="reading-mode">默认阅读格式</label>
             <select id="reading-mode" value={workspace.readingMode} disabled={pending}
               onChange={(event) => void savePreference(event.currentTarget.value as MailReadingMode,

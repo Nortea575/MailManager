@@ -208,6 +208,7 @@ export class Workspace {
     return {
       appVersion: this.appVersion,
       theme: this.getTheme(),
+      performanceMode: this.getPreference('performanceMode'),
       readingMode: this.getPreference('plainTextReading') ? 'text' : 'html',
       accountGrouping: this.getPreference('customAccountGrouping') ? 'custom' : 'provider',
       closeToTray: this.getCloseToTray(),
@@ -227,6 +228,10 @@ export class Workspace {
 
   setTheme(theme: MailTheme): void {
     this.setPreference('lightTheme', theme === 'light');
+  }
+
+  setPerformanceMode(enabled: boolean): void {
+    this.setPreference('performanceMode', enabled);
   }
 
   setReadingMode(mode: MailReadingMode): void {

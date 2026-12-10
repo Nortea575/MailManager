@@ -1,10 +1,10 @@
-import { CaretRightIcon, EnvelopeSimpleIcon, FolderSimpleIcon, StackIcon } from '@phosphor-icons/react';
+import { CaretRightIcon, FolderSimpleIcon, GearSixIcon, PlusIcon, StackIcon } from '@phosphor-icons/react';
 import { useState } from 'react';
 import type { AccountGrouping, MailAccount, ProviderId } from '../shared/mail';
 import { accountStatuses, ProviderMark, providers } from './mail-ui';
 
-export function AccountNavigation({ accounts, grouping, groupingBusy, groupingError, unread, unreadError, account, unreadView,
-  syncing, chooseAccount, onGroupingChange, retryUnread }: {
+export function AccountNavigation({ accounts, grouping, groupingBusy, groupingError, unread, unreadError, account,
+  syncing, chooseAccount, onGroupingChange, retryUnread, addAccount, manageAccounts }: {
   accounts: MailAccount[];
   grouping: AccountGrouping;
   groupingBusy: boolean;
@@ -12,11 +12,12 @@ export function AccountNavigation({ accounts, grouping, groupingBusy, groupingEr
   unread: Record<string, number | null>;
   unreadError: string;
   account: string | null;
-  unreadView: boolean;
   syncing: { accountId: string }[];
-  chooseAccount: (id: string | null, unreadView?: boolean) => void;
+  chooseAccount: (id: string | null) => void;
   onGroupingChange: (mode: AccountGrouping) => void;
   retryUnread: () => void;
+  addAccount: () => void;
+  manageAccounts: () => void;
 }) {
   const [collapsed, setCollapsed] = useState(new Set<string>());
   const groups = new Map<string, { name: string; provider?: ProviderId; accounts: MailAccount[] }>();
@@ -34,27 +35,23 @@ export function AccountNavigation({ accounts, grouping, groupingBusy, groupingEr
     }
   }
 
-  if (!accounts.length) return <p className="sidebar-empty">暂无邮箱账号</p>;
-
   return <>
-    <button type="button" className="navigation-row" aria-pressed={account === null && !unreadView} onClick={() => chooseAccount(null)}>
-      <StackIcon size={18} aria-hidden="true" /><span className="navigation-name">所有账号</span>
-    </button>
-    <button type="button" className="navigation-row" aria-current={unreadView ? 'page' : undefined} onClick={() => chooseAccount(null, true)}>
-      <EnvelopeSimpleIcon size={18} aria-hidden="true" /><span className="navigation-name">全部未读</span>
-    </button>
-    <div className="account-grouping">
+    {accounts.length > 0 && <div className="account-popover-scope">
+      <button type="button" className="navigation-row" aria-pressed={account === null} onClick={() => chooseAccount(null)}>
+        <StackIcon size={18} aria-hidden="true" /><span className="navigation-name">所有账号</span>
+      </button>
       <select aria-label="账号分组方式" value={grouping} disabled={groupingBusy}
         onChange={(event) => onGroupingChange(event.currentTarget.value as AccountGrouping)}>
         <option value="provider">按平台</option>
         <option value="custom">按自定义分组</option>
       </select>
-      {groupingError && <p className="sidebar-grouping-error" role="alert">{groupingError}</p>}
-      {unreadError && <p className="sidebar-grouping-error" role="status">{unreadError}{' '}
+      {groupingError && <p className="account-menu-error" role="alert">{groupingError}</p>}
+      {unreadError && <p className="account-menu-error" role="status">{unreadError}{' '}
         <button type="button" className="text-button" onClick={retryUnread}>重试</button>
       </p>}
-    </div>
-    {[...groups].map(([id, group]) => {
+    </div>}
+    <div className="account-popover-groups">
+      {[...groups].map(([id, group]) => {
       const open = !collapsed.has(id);
       return <div className="account-group" key={id}>
         <button type="button" className="navigation-row account-group-toggle" aria-expanded={open} title={group.name} onClick={() => {
@@ -93,6 +90,13 @@ export function AccountNavigation({ accounts, grouping, groupingBusy, groupingEr
           })}
         </div>}
       </div>;
-    })}
+      })}
+    </div>
+    <div className="account-popover-actions">
+      <button type="button" className="quiet-button" onClick={addAccount}><PlusIcon size={15} aria-hidden="true" />添加账号</button>
+      {accounts.length > 0 && <button type="button" className="quiet-button" onClick={manageAccounts}>
+        <GearSixIcon size={15} aria-hidden="true" />管理账号
+      </button>}
+    </div>
   </>;
 }

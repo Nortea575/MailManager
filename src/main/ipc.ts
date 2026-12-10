@@ -66,6 +66,11 @@ export function desktopRequests(
     await native.setTheme(theme);
     return null;
   });
+  on('workspace:set-performance-mode', (enabled) => {
+    if (typeof enabled !== 'boolean') throw new MailError('invalid', '请选择是否启用性能模式。');
+    workspace.setPerformanceMode(enabled);
+    return null;
+  });
   on('workspace:set-reading-mode', (mode) => {
     if (mode !== 'html' && mode !== 'text') throw new MailError('invalid', '请选择 HTML 或纯文本阅读模式。');
     workspace.setReadingMode(mode);

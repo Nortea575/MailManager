@@ -206,6 +206,7 @@ export type AppUpdateInfo = {
 export interface WorkspaceState {
   appVersion: string;
   theme: MailTheme;
+  performanceMode: boolean;
   readingMode: MailReadingMode;
   accountGrouping: AccountGrouping;
   closeToTray: boolean;
@@ -218,6 +219,7 @@ export interface WorkspaceState {
 export interface MailBridge {
   getWorkspace(): Promise<WorkspaceState>;
   setTheme(theme: MailTheme): Promise<MailResult<null>>;
+  setPerformanceMode(enabled: boolean): Promise<MailResult<null>>;
   setReadingMode(mode: MailReadingMode): Promise<MailResult<null>>;
   setAccountGrouping(mode: AccountGrouping): Promise<MailResult<null>>;
   setCloseToTray(enabled: boolean): Promise<MailResult<null>>;

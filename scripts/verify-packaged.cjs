@@ -65,7 +65,25 @@ async function withApp(userData, caFile, use) {
       candidate.url() === 'https://app.mailmanager.local/index.html'), 'The local WebView2 workspace did not open.');
     const pageErrors = [];
     page.on('pageerror', (error) => pageErrors.push(error.message));
-    await page.getByRole('navigation', { name: '邮件视图' }).waitFor({ state: 'attached' });
+    await page.addInitScript(() => {
+      if (window !== window.top) return;
+      let mailManager;
+      window.fixtureMessageReads = [];
+      Object.defineProperty(window, 'mailManager', {
+        configurable: true,
+        get: () => mailManager,
+        set: (bridge) => {
+          const getMessage = bridge.getMessage;
+          bridge.getMessage = (...args) => {
+            window.fixtureMessageReads.push(args);
+            return getMessage(...args);
+          };
+          mailManager = bridge;
+        },
+      });
+    });
+    await page.reload();
+    await page.locator('.mail-list').waitFor();
     await page.setViewportSize({ width: 1360, height: 820 });
     try {
       await use(page, { pid: child.pid, env });
@@ -99,13 +117,21 @@ function openedMailLinks(profile, count) {
   }, 'The expected links did not reach the Windows host.');
 }
 
+async function openAccounts(page) {
+  const trigger = button(page, '切换邮箱');
+  if (await trigger.getAttribute('aria-expanded') !== 'true') await trigger.click();
+  const navigation = page.getByRole('navigation', { name: '邮箱账号', exact: true });
+  await navigation.waitFor();
+  return navigation;
+}
+
+async function assertListOnly(page, detailRequests) {
+  assert.equal(await page.locator('.reading-pane, .message-row[aria-current]').count(), 0);
+  assert.equal(await page.evaluate(() => window.fixtureMessageReads.length), detailRequests);
+}
+
 async function addByUi(page, name, fixture) {
-  if (await button(page, '管理账号').isVisible()) {
-    await button(page, '管理账号').click();
-    await button(accountDialog(page, '管理账号'), '添加账号').click();
-  } else {
-    await button(page, '添加账号').first().click();
-  }
+  await button(await openAccounts(page), '添加账号').click();
   const providers = accountDialog(page, '添加账号');
   for (const provider of ['QQ 邮箱', '网易 163 邮箱', '西交学生邮箱', 'Outlook', 'Gmail', '其他邮箱']) {
     assert.equal(await button(providers, provider).count(), 1);
@@ -129,19 +155,21 @@ async function addByUi(page, name, fixture) {
 }
 
 async function manage(page, name) {
-  await button(page, '管理账号').click();
+  await button(await openAccounts(page), '管理账号').click();
   await button(accountDialog(page, '管理账号'), new RegExp('^设置 ' + name)).click();
 }
 
 async function chooseTheme(page, theme) {
-  await button(page, '设置').click();
-  const settings = accountDialog(page, '设置');
-  const choice = button(settings, theme === 'light' ? '白昼' : '黑夜');
+  const trigger = button(page, '外观');
+  await trigger.click();
+  const appearance = accountDialog(page, '外观');
+  const choice = appearance.getByRole('radio', { name: theme === 'light' ? '白昼' : '黑夜', exact: true });
   await choice.click();
   await page.waitForFunction((expected) => document.documentElement.dataset.theme === expected, theme);
-  assert.equal(await choice.getAttribute('aria-pressed'), 'true');
+  assert.equal(await choice.isChecked(), true);
   assert.equal(await page.evaluate(async () => (await window.mailManager.getWorkspace()).theme), theme);
-  await button(settings, '关闭窗口').click();
+  await trigger.click();
+  await appearance.waitFor({ state: 'hidden' });
 }
 
 async function verify() {
@@ -173,38 +201,12 @@ async function verify() {
       assert.equal(await page.evaluate(() => 'setPreviewEnabled' in window.mailManager), false);
       const initial = await page.evaluate(() => window.mailManager.getWorkspace());
       const { version: appVersion } = require('../package.json');
-      assert.deepEqual(initial, { appVersion, theme: 'dark', readingMode: 'html', closeToTray: false, accountGrouping: 'provider',
+      assert.deepEqual(initial, { appVersion, theme: 'dark', performanceMode: false, readingMode: 'html', closeToTray: false, accountGrouping: 'provider',
         paneWidths: { sidebarWidth: 224, listWidth: 396 }, credentialsAvailable: true, accounts: [], oauthConfigured: { gmail: false, outlook: false } });
       await chooseTheme(page, 'light');
-      const sidebarSplitter = page.getByRole('separator', { name: '调整邮箱导航宽度', exact: true });
-      const listSplitter = page.getByRole('separator', { name: '调整邮件列表宽度', exact: true });
-      await sidebarSplitter.waitFor();
-      const handle = await sidebarSplitter.boundingBox();
-      const x = handle.x + handle.width / 2;
-      const y = handle.y + handle.height / 2;
-      await page.mouse.move(x, y);
-      await page.mouse.down();
-      await page.mouse.move(x + 40, y, { steps: 5 });
-      await sidebarSplitter.and(page.locator('[aria-valuenow="264"]')).waitFor();
-      assert.deepEqual((await page.evaluate(() => window.mailManager.getWorkspace())).paneWidths, initial.paneWidths);
-      await page.mouse.up();
-      const availableListSplitter = listSplitter.and(page.locator(':not([aria-disabled="true"])'));
-      await availableListSplitter.press('ArrowRight');
-      await page.waitForFunction(async () => {
-        const { sidebarWidth, listWidth } = (await window.mailManager.getWorkspace()).paneWidths;
-        return sidebarWidth === 264 && listWidth === 412;
-      });
-      await availableListSplitter.dblclick();
-      await page.waitForFunction(async () => (await window.mailManager.getWorkspace()).paneWidths.listWidth === 396);
-      await availableListSplitter.press('ArrowRight');
-      await page.waitForFunction(async () => (await window.mailManager.getWorkspace()).paneWidths.listWidth === 412);
-      paneWidths = (await page.evaluate(() => window.mailManager.getWorkspace())).paneWidths;
-      await page.setViewportSize({ width: 980, height: 820 });
-      await sidebarSplitter.waitFor({ state: 'hidden' });
-      await page.setViewportSize({ width: 1360, height: 820 });
-      await sidebarSplitter.waitFor({ state: 'visible' });
-      assert.equal(await sidebarSplitter.getAttribute('aria-valuenow'), '264');
-      assert.equal(await listSplitter.getAttribute('aria-valuenow'), '412');
+      await page.waitForFunction(() => document.documentElement.dataset.performanceMode === 'false');
+      await assertListOnly(page, 0);
+      assert.equal(await page.getByRole('separator').count(), 0);
       if (process.env.MAILMANAGER_CAPTURE_DIR) {
         await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '空工作台.png') });
       }
@@ -217,6 +219,80 @@ async function verify() {
         return folders.ok && inbox.ok && inbox.value.messages.some((entry) => entry.subject === subject) &&
           folders.value.some((folder) => folder.id === 'Projects' && folder.fullySynced);
       }, { id: syncAccountId, subject: oldestSubject });
+      const list = page.locator('.mail-list');
+      const readerPane = page.getByRole('region', { name: '邮件阅读区', exact: true });
+      const listSplitter = page.getByRole('separator', { name: '调整邮件列表宽度', exact: true });
+      const scroller = list.locator('.list-scroll');
+      const listWidth = (await list.boundingBox()).width;
+      assert.ok(Math.abs(listWidth - (await page.locator('.workspace').boundingBox()).width) < 1);
+      assert.equal(await listSplitter.count(), 0);
+      assert.match(await button(page, '切换邮箱').innerText(), /收件测试/u);
+      assert.equal(await page.getByRole('navigation', { name: '邮箱账号' }).count(), 0);
+      await assertListOnly(page, 0);
+      if (process.env.MAILMANAGER_CAPTURE_DIR) {
+        await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '全宽收件箱.png'), scale: 'css' });
+      }
+
+      const oldest = button(list, oldestSubject);
+      const search = page.getByRole('searchbox', { name: '搜索邮件' });
+      await search.fill(oldestSubject);
+      await oldest.waitFor();
+      await assertListOnly(page, 0);
+      await search.fill('');
+      await button(list, '加载更多').click();
+      await oldest.waitFor();
+      await assertListOnly(page, 0);
+      const interiorSubject = '早期邮件 285';
+      const interior = button(list, interiorSubject);
+      await interior.scrollIntoViewIfNeeded();
+      const beforeDesktop = await scroller.evaluate((element) => element.scrollTop);
+      assert.ok(beforeDesktop > 0);
+      await interior.click();
+      await readerPane.getByRole('heading', { name: interiorSubject, exact: true }).waitFor();
+      const readerBounds = await readerPane.boundingBox();
+      const splitListBounds = await list.boundingBox();
+      assert.ok(Math.abs(splitListBounds.width - initial.paneWidths.listWidth) < 1);
+      assert.ok(Math.abs(splitListBounds.x + splitListBounds.width - readerBounds.x) < 1);
+      assert.ok(Math.abs(readerBounds.x + readerBounds.width - listWidth) < 1);
+      assert.equal(await page.evaluate(() => window.fixtureMessageReads.length), 1);
+      const splitterBounds = await listSplitter.boundingBox();
+      const x = splitterBounds.x + splitterBounds.width / 2;
+      const y = splitterBounds.y + splitterBounds.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 40, y, { steps: 5 });
+      await listSplitter.and(page.locator('[aria-valuenow="436"]')).waitFor();
+      assert.deepEqual((await page.evaluate(() => window.mailManager.getWorkspace())).paneWidths, initial.paneWidths);
+      await page.mouse.up();
+      const availableListSplitter = listSplitter.and(page.locator(':not([aria-disabled="true"])'));
+      await availableListSplitter.dblclick();
+      await page.waitForFunction(async () => (await window.mailManager.getWorkspace()).paneWidths.listWidth === 396);
+      await availableListSplitter.press('ArrowRight');
+      await page.waitForFunction(async () => (await window.mailManager.getWorkspace()).paneWidths.listWidth === 412);
+      paneWidths = (await page.evaluate(() => window.mailManager.getWorkspace())).paneWidths;
+      assert.equal(paneWidths.sidebarWidth, initial.paneWidths.sidebarWidth);
+      const splitScroll = await scroller.evaluate((element) => element.scrollTop);
+      await button(readerPane, '关闭阅读区').click();
+      await assertListOnly(page, 1);
+      assert.equal(await interior.evaluate((element) => element === document.activeElement), true);
+      const restoredScroll = await scroller.evaluate((element) => element.scrollTop);
+      assert.ok(Math.abs(restoredScroll - splitScroll) < 2, `Desktop scroll changed from ${splitScroll} to ${restoredScroll}`);
+      assert.ok(Math.abs((await list.boundingBox()).width - listWidth) < 1);
+
+      await page.setViewportSize({ width: 980, height: 820 });
+      await interior.scrollIntoViewIfNeeded();
+      const beforeCompact = await scroller.evaluate((element) => element.scrollTop);
+      await interior.click();
+      await readerPane.getByRole('heading', { name: interiorSubject, exact: true }).waitFor();
+      assert.equal(await list.isVisible(), false);
+      assert.equal(await listSplitter.count(), 0);
+      assert.ok(Math.abs((await readerPane.boundingBox()).width - 980) < 1);
+      await button(readerPane, '返回列表').click();
+      await assertListOnly(page, 2);
+      assert.equal(await interior.evaluate((element) => element === document.activeElement), true);
+      assert.ok(Math.abs(await scroller.evaluate((element) => element.scrollTop) - beforeCompact) < 2);
+      await page.setViewportSize({ width: 1360, height: 820 });
+
       const storage = await page.evaluate(() => window.mailManager.getMailStorage());
       assert.equal(storage.ok, true);
       assert.ok(storage.value.databaseBytes > 0);
@@ -266,6 +342,11 @@ async function verify() {
         await htmlText.scrollIntoViewIfNeeded();
         await page.screenshot({ path: join(process.env.MAILMANAGER_CAPTURE_DIR, '格式化邮件.png'), scale: 'css' });
       }
+      await textLink.press('Escape');
+      await assertListOnly(page, 3);
+      const firstMail = button(list, first.messages[0].subject);
+      assert.equal(await firstMail.evaluate((element) => element === document.activeElement), true);
+      await firstMail.click();
       await button(page, '查看纯文本').click();
       await page.locator('.plain-message').filter({ hasText: 'café' }).waitFor();
       await page.getByRole('link', { name: styledWebAddress, exact: true }).click();
@@ -323,7 +404,35 @@ async function verify() {
       await button(page, '标为已读').waitFor();
       assert.doesNotMatch(first.folders.get('INBOX').messages.find(({ uid }) => uid === 9).flags, /\\Seen/);
 
+      const oauthLinks = [];
+      for (const [provider, links] of [
+        ['Gmail', [
+          ['启用 Gmail API', 'https://console.cloud.google.com/apis/library/gmail.googleapis.com'],
+          ['创建 OAuth 客户端', 'https://console.cloud.google.com/auth/clients'],
+        ]],
+        ['Outlook', [
+          ['打开应用注册', 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade'],
+          ['打开 IMAP 设置', 'https://go.microsoft.com/fwlink/?linkid=875424'],
+        ]],
+      ]) {
+        await button(await openAccounts(page), '添加账号').click();
+        await button(accountDialog(page, '添加账号'), provider).click();
+        await button(accountDialog(page, '连接邮箱'), '配置 OAuth 客户端').click();
+        const oauth = accountDialog(page, '配置 OAuth 客户端');
+        const clientId = oauth.getByLabel('客户端 ID', { exact: true });
+        await clientId.fill('fixture-client-id');
+        for (const [label, url] of links) {
+          await button(oauth, label).click();
+          oauthLinks.push(url);
+          assert.deepEqual((await openedMailLinks(profile, 3 + oauthLinks.length)).slice(3), oauthLinks);
+          assert.equal(await clientId.inputValue(), 'fixture-client-id');
+        }
+        await button(oauth, '关闭窗口').click();
+      }
+      assert.deepEqual((await page.evaluate(() => window.mailManager.getWorkspace())).oauthConfigured, initial.oauthConfigured);
+
       await addByUi(page, secondName, second);
+      await assertListOnly(page, 4);
       assert.equal(await button(page, first.messages[0].subject).count(), 0);
       const liveAccounts = (await page.evaluate(() => window.mailManager.getWorkspace())).accounts;
       firstId = liveAccounts.find((account) => account.name === firstName).id;
@@ -386,7 +495,7 @@ async function verify() {
       assert.equal(account.name, renamed);
       assert.equal(account.status, 'ready');
 
-      const rail = page.getByRole('navigation', { name: '邮件视图' });
+      const rail = await openAccounts(page);
       const grouping = rail.getByLabel('账号分组方式', { exact: true });
       assert.equal(await grouping.inputValue(), 'provider');
       await rail.locator('button[aria-expanded]').filter({ hasText: '其他邮箱' }).waitFor();
@@ -397,6 +506,7 @@ async function verify() {
       await page.waitForFunction(async (id) => (await window.mailManager.getWorkspace()).accounts
         .find((item) => item.id === id)?.groupName === '工作邮箱', firstId);
       await button(page.getByRole('dialog'), '关闭窗口').click();
+      await openAccounts(page);
       await grouping.selectOption('custom');
       const customGroup = rail.locator('button[aria-expanded]').filter({ hasText: '工作邮箱' });
       const firstRow = rail.locator('.account-row').filter({ hasText: renamed });
@@ -407,8 +517,9 @@ async function verify() {
       await firstRow.locator('.account-unread').filter({ hasText: /^207$/u }).waitFor();
       await secondRow.locator('.account-unread').filter({ hasText: /^2$/u }).waitFor();
 
-      await button(rail, '全部未读').click();
-      const list = page.locator('.mail-list');
+      await button(page, '切换邮箱').press('Escape');
+      await button(list, '全部未读').click();
+      await assertListOnly(page, 4);
       await button(list, '选择邮件').click();
       await list.getByText('全选当前筛选结果', { exact: true }).click();
       await list.locator('.batch-selected-count').filter({ hasText: /^已选 209 封$/u }).waitFor();
@@ -419,15 +530,29 @@ async function verify() {
       await button(list, '批量标为已读').click();
       await list.locator('.batch-result').filter({ hasText: /已将 2 封邮件标为已读.*207 封标记失败/u }).waitFor();
       await list.locator('.batch-failure').filter({ hasText: renamed }).waitFor();
+      await openAccounts(page);
       await secondRow.locator('.account-unread').filter({ hasText: /^0$/u }).waitFor();
+      await button(page, '切换邮箱').press('Escape');
       const retained = list.getByRole('checkbox', { name: `选择 ${first.messages[0].subject}（${renamed}）`, exact: true });
       assert.equal(await retained.isChecked(), true);
       assert.equal(first.messages.filter(({ flags }) => !flags.includes('\\Seen')).length, 207);
       first.state.rejectStore = false;
       await button(list, '批量标为已读').click();
       await list.locator('.batch-result').filter({ hasText: /已将 207 封邮件标为已读/u }).waitFor();
+      await openAccounts(page);
       await firstRow.locator('.account-unread').filter({ hasText: /^0$/u }).waitFor();
+      await button(page, '切换邮箱').press('Escape');
       assert.ok(first.messages.every(({ flags }) => flags.includes('\\Seen')));
+
+      const appearanceTrigger = button(page, '外观');
+      await appearanceTrigger.click();
+      const appearance = accountDialog(page, '外观');
+      const performanceMode = appearance.getByRole('switch', { name: '性能模式', exact: true });
+      assert.equal(await performanceMode.isChecked(), false);
+      await performanceMode.click();
+      await page.waitForFunction(() => document.documentElement.dataset.performanceMode === 'true');
+      assert.equal(await performanceMode.isChecked(), true);
+      await appearanceTrigger.click();
 
       assert.equal(windowSignal(nativeHandle, 0x0112, 0xF060), true);
       await until(() => !windowSignal(nativeHandle), 'The window was not in the tray before the sync check.');
@@ -442,6 +567,7 @@ async function verify() {
       const reopen = spawn(executablePath, [], { env: app.env, windowsHide: true, stdio: 'ignore' });
       assert.equal((await once(reopen, 'exit'))[0], 0);
       await button(list, backgroundSubject).waitFor();
+      await assertListOnly(page, 4);
     });
 
     const dbPath = join(profile, 'workspace.sqlite3');
@@ -475,10 +601,12 @@ async function verify() {
 
     first.state.failedFolders.add('INBOX');
     await withApp(profile, caFile, async (page) => {
-      await button(page, '管理账号').waitFor();
+      await button(page, '切换邮箱').waitFor();
       await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
+      await page.waitForFunction(() => document.documentElement.dataset.performanceMode === 'true');
       const restoredSettings = await page.evaluate(() => window.mailManager.getWorkspace());
       assert.equal(restoredSettings.theme, 'light');
+      assert.equal(restoredSettings.performanceMode, true);
       assert.equal(restoredSettings.readingMode, 'text');
       assert.equal(restoredSettings.closeToTray, true);
       assert.equal(restoredSettings.accountGrouping, 'custom');
@@ -501,6 +629,9 @@ async function verify() {
       }
 
       const archiveSubject = first.messages[0].subject;
+      await button(page, archiveSubject).waitFor();
+      await assertListOnly(page, 0);
+      assert.match(await button(page, '切换邮箱').innerText(), /所有账号/u);
       await button(page, archiveSubject).click();
       await page.getByRole('heading', { name: archiveSubject, exact: true }).waitFor();
       await page.locator('.plain-message').filter({ hasText: 'café' }).waitFor();
@@ -509,15 +640,18 @@ async function verify() {
       await button(page, archiveSubject).waitFor({ state: 'hidden' });
       assert.ok(first.folders.get('Archive').messages.some(({ subject }) => subject === archiveSubject));
       assert.ok(!second.folders.get('Archive').messages.some(({ subject }) => subject === archiveSubject));
+      await assertListOnly(page, 1);
 
-      const rail = page.getByRole('navigation', { name: '邮件视图' });
-      await button(rail, new RegExp('^' + renamed)).click();
-      await button(rail, 'Archive').click();
+      const folderPicker = page.getByRole('combobox', { name: '切换文件夹', exact: true });
+      await button(await openAccounts(page), new RegExp('^' + renamed)).click();
+      await folderPicker.selectOption('Archive');
       await button(page, archiveSubject).waitFor();
-      await button(rail, new RegExp('^' + secondName)).click();
-      await button(rail, 'Projects').click();
+      await assertListOnly(page, 1);
+      await button(await openAccounts(page), new RegExp('^' + secondName)).click();
+      await folderPicker.selectOption('Projects');
       await button(page, 'Recent project update').waitFor();
       await button(page, historySubject).waitFor();
+      await assertListOnly(page, 1);
 
       const historyDate = second.folders.get('Projects').messages.find(({ subject }) => subject === historySubject).date;
       const historySecond = Math.floor(historyDate.getTime() / 1000) * 1000;
@@ -530,13 +664,14 @@ async function verify() {
         [[secondId, 'Projects', historySubject]]);
       assert.deepEqual(historic.value.coverage[0].checkedFolders, ['Projects']);
 
-      await button(rail, '所有账号').click();
+      await button(await openAccounts(page), '所有账号').click();
       first.state.failedFolders.add('Projects');
       await page.getByRole('searchbox', { name: '搜索邮件' }).fill(historySubject);
       await button(page, '搜索邮箱').click();
       await page.getByRole('heading', { name: '邮箱搜索结果', exact: true }).waitFor();
       await page.getByText(/未完整检查.*收件测试改名/).first().waitFor();
       assert.equal(await button(page, historySubject).count(), 1);
+      await assertListOnly(page, 1);
       await page.getByText('查看搜索范围', { exact: true }).click();
       await page.getByText(/未检查 Projects/).waitFor();
       await button(page, historySubject).click();
@@ -555,6 +690,7 @@ async function verify() {
       await button(page, '同步全部邮件').click();
       await page.getByText(/同步未覆盖全部目标文件夹.*收件测试改名/).waitFor();
       assert.deepEqual(await page.evaluate((id) => window.mailManager.getMessages(id, 'Projects'), firstId), projectCache);
+      await assertListOnly(page, 2);
       first.state.failedFolders.clear();
 
       for (const folder of first.folders.keys()) first.state.failedFolders.add(folder);
@@ -585,7 +721,7 @@ async function verify() {
     assert.equal(first.commands.some((command) => ['EXPUNGE', 'DELETE'].includes(command)), false);
     assert.ok(first.operations.some(({ command, folderId, uid }) => command === 'UID STORE' && folderId === 'INBOX' && uid === 9));
     assert.ok(second.operations.some(({ command, folderId, target }) => command === 'UID MOVE' && folderId === 'Projects' && target === 'Archive'));
-    console.log('Packaged WebView2 UI passed: MIME links and single scroll, account grouping and batch read, paging, tray inbox sync, migration, search, SMTP and DPAPI.');
+    console.log('Packaged WebView2 UI passed: full-width inbox, on-demand reading, appearance persistence, OAuth and MIME links, account grouping, batch read, paging, tray inbox sync, migration, search, SMTP and DPAPI.');
   } finally {
     await Promise.all(accountFixtures.map((fixture) => fixture.close()));
     assert.equal(dirname(resolve(temporary)), base);

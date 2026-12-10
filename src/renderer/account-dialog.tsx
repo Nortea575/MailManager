@@ -10,10 +10,48 @@ type Page =
   | { kind: 'oauth'; provider: OAuthProviderId }
   | { kind: 'account' | 'group' | 'reauthorize' | 'remove'; accountId: string };
 
-const oauthHelp = {
-  gmail: '在 Google Cloud 启用 Gmail API，然后在 Google Auth Platform 创建「桌面应用」类型的 OAuth 客户端。如果应用面向外部用户且处于测试状态，请将该邮箱添加为测试用户。桌面回调使用临时本地端口。',
-  outlook: '在 Microsoft Entra 注册支持个人 Microsoft 账号的应用。添加「移动和桌面应用程序」平台，登记 http://localhost 并启用公共客户端流。请在 Outlook.com 的邮件设置中开启 IMAP。',
-};
+const oauthSetup = {
+  gmail: {
+    help: '在同一个 Google Cloud 项目中启用 Gmail API 并创建「桌面应用」类型的客户端。如果应用面向外部用户且处于测试状态，请将要连接的 Gmail 地址添加为测试用户。',
+    links: [
+      { label: '启用 Gmail API', href: 'https://console.cloud.google.com/apis/library/gmail.googleapis.com' },
+      { label: '创建 OAuth 客户端', href: 'https://console.cloud.google.com/auth/clients' },
+    ],
+  },
+  outlook: {
+    help: '注册支持个人 Microsoft 账号的应用。在「身份验证」中添加「移动和桌面应用程序」平台，填入重定向 URI http://localhost 并启用公共客户端流。然后在 Outlook.com 中开启 IMAP。',
+    links: [
+      { label: '打开应用注册', href: 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade' },
+      { label: '打开 IMAP 设置', href: 'https://go.microsoft.com/fwlink/?linkid=875424' },
+    ],
+  },
+} satisfies Record<OAuthProviderId, { help: string; links: { label: string; href: `https://${string}` }[] }>;
+
+function OAuthSetup({ provider }: { provider: OAuthProviderId }) {
+  const [linkError, setLinkError] = useState('');
+  const { help, links } = oauthSetup[provider];
+
+  return (
+    <>
+      <p className="form-hint">{help}</p>
+      <div className="account-actions">
+        {links.map(({ label, href }) => (
+          <button key={href} type="button" className="quiet-button" onClick={async () => {
+            setLinkError('');
+            try {
+              await mailRequest(window.mailManager.openMailLink(href));
+            } catch (cause) {
+              setLinkError(mailError(cause, '无法在默认浏览器中打开链接，请重试。'));
+            }
+          }}>
+            <ArrowSquareOutIcon size={15} aria-hidden="true" />{label}
+          </button>
+        ))}
+      </div>
+      {linkError && <p className="form-error" role="alert">{linkError}</p>}
+    </>
+  );
+}
 
 function ServerFields({ protocol }: { protocol: 'IMAP' | 'SMTP' }) {
   const [security, setSecurity] = useState<MailServer['security']>('tls');
@@ -222,7 +260,7 @@ export function AccountDialog({ workspace, initialPage, onClose, onUpdate, onCon
               )}
               {page.kind === 'oauth' && (
                 <>
-                  <p className="form-hint">{oauthHelp[page.provider]}</p>
+                  <OAuthSetup provider={page.provider} />
                   {workspace.oauthConfigured[page.provider] && <p className="form-hint">更换客户端 ID 后，此服务已有账号需要重新授权。</p>}
                   <label>客户端 ID <input name="clientId" spellCheck={false} autoComplete="off" autoFocus required
                     placeholder={page.provider === 'outlook' ? 'Application (client) ID' : undefined} /></label>

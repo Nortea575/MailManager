@@ -23,10 +23,11 @@ pre{white-space:pre-wrap}
 
 const zoomSteps = [0.25, 0.5, 0.67, 0.8, 1, 1.25, 1.5, 2];
 
-function FormattedMessage({ html, text, onOpenLink, toggleFormat }: {
+function FormattedMessage({ html, text, onOpenLink, onEscape, toggleFormat }: {
   html: string;
   text: string;
   onOpenLink: (href: string) => void;
+  onEscape: () => void;
   toggleFormat: () => void;
 }) {
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -113,11 +114,19 @@ function FormattedMessage({ html, text, onOpenLink, toggleFormat }: {
     };
     frameDocument.addEventListener('click', activateLink, true);
     frameDocument.addEventListener('auxclick', activateLink, true);
+    function handleEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onEscape();
+      }
+    }
+    frameDocument.addEventListener('keydown', handleEscape);
     return () => {
       frameDocument.removeEventListener('click', activateLink, true);
       frameDocument.removeEventListener('auxclick', activateLink, true);
+      frameDocument.removeEventListener('keydown', handleEscape);
     };
-  }, [frameDocument, onOpenLink]);
+  }, [frameDocument, onOpenLink, onEscape]);
 
   const currentScale = zoom ?? scale;
   const percent = Math.round(currentScale * 100);
@@ -177,7 +186,10 @@ function PlainMessage({ text, onOpenLink }: { text: string; onOpenLink: (href: s
   return <p className="message-body plain-message">{parts}{text.slice(end)}</p>;
 }
 
-function MessageBody({ html, text, readingMode }: Pick<MailDetail, 'html' | 'text'> & { readingMode: MailReadingMode }) {
+function MessageBody({ html, text, readingMode, onEscape }: Pick<MailDetail, 'html' | 'text'> & {
+  readingMode: MailReadingMode;
+  onEscape: () => void;
+}) {
   const [formatted, setFormatted] = useState(readingMode === 'html');
   const [linkError, setLinkError] = useState('');
 
@@ -194,7 +206,7 @@ function MessageBody({ html, text, readingMode }: Pick<MailDetail, 'html' | 'tex
   return <>
     {linkError && <p className="form-error" role="alert" style={{ position: 'sticky', top: 0, zIndex: 1,
       padding: '4px 0', backgroundColor: 'var(--ground)' }}>{linkError}</p>}
-    {html && (formatted || !text) ? <FormattedMessage html={html} text={text} onOpenLink={openLink} toggleFormat={() => setFormatted(false)} />
+    {html && (formatted || !text) ? <FormattedMessage html={html} text={text} onOpenLink={openLink} onEscape={onEscape} toggleFormat={() => setFormatted(false)} />
       : text ? <>
         {html && <div className="body-display"><button type="button" className="quiet-button"
           onClick={() => setFormatted(true)}>查看格式化正文</button></div>}
@@ -203,11 +215,12 @@ function MessageBody({ html, text, readingMode }: Pick<MailDetail, 'html' | 'tex
   </>;
 }
 
-export function RealMessage({ detail, headingRef, readingMode, onConnectionIssue }: {
+export function RealMessage({ detail, headingRef, readingMode, onConnectionIssue, onEscape }: {
   detail: MailDetail;
   headingRef: RefObject<HTMLHeadingElement | null>;
   readingMode: MailReadingMode;
   onConnectionIssue: (accountId: string, cause: unknown) => void;
+  onEscape: () => void;
 }) {
   const { message } = detail;
   const sender = message.sender.name || message.sender.address || '未知发件人';
@@ -249,7 +262,7 @@ export function RealMessage({ detail, headingRef, readingMode, onConnectionIssue
         </div>
         <time dateTime={message.receivedAt}>{date.format(new Date(message.receivedAt))}</time>
       </div>
-      <MessageBody key={readingMode} html={detail.html} text={detail.text} readingMode={readingMode} />
+      <MessageBody key={readingMode} html={detail.html} text={detail.text} readingMode={readingMode} onEscape={onEscape} />
       {!!detail.attachments.length && (
         <section className="attachment" aria-labelledby="attachment-title">
           <h3 id="attachment-title"><PaperclipIcon size={16} aria-hidden="true" />附件 <span>{detail.attachments.length}</span></h3>

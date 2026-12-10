@@ -97,10 +97,11 @@ export function MailDialog({ title, children, busy, onClose }: {
     if (!dialog.contains(document.activeElement)) {
       dialog.querySelector<HTMLElement>('.dialog-header h2')!.focus({ preventScroll: true });
     }
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (document.documentElement.dataset.performanceMode === 'true' ||
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     const animation = dialog.querySelector('.dialog-body')?.animate(
       [{ opacity: .72, translate: '0 3px' }, { opacity: 1, translate: '0 0' }],
-      { duration: 150, easing: 'cubic-bezier(.16, 1, .3, 1)' },
+      { duration: 200, easing: 'cubic-bezier(.22, 1, .36, 1)' },
     );
     return () => animation?.cancel();
   }, [title]);

@@ -51,6 +51,7 @@ function subscribe<T>(name: string, listener: (value: T) => void): () => void {
 window.mailManager ??= {
   getWorkspace: () => invoke('workspace:get'),
   setTheme: theme => invoke('workspace:set-theme', theme),
+  setPerformanceMode: enabled => invoke('workspace:set-performance-mode', enabled),
   setReadingMode: mode => invoke('workspace:set-reading-mode', mode),
   setAccountGrouping: mode => invoke('workspace:set-account-grouping', mode),
   setCloseToTray: enabled => invoke('workspace:set-close-to-tray', enabled),
