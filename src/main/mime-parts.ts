@@ -1,4 +1,3 @@
-import { convert } from 'html-to-text';
 import { attachmentLimit, type MailAttachment } from '../shared/mail';
 import type { FormatMailHtml } from './adapter';
 
@@ -24,6 +23,19 @@ function isInlineImage<Source>(part: MimePart<Source>): part is InlineImage<Sour
 
 function normalizeId(id: string) {
   return id.trim().replace(/^<([^<>]+)>$/u, '$1').toLowerCase();
+}
+
+export function mailHtmlToText(html: string): string {
+  const { convert } = require('html-to-text') as typeof import('html-to-text');
+  return convert(html, {
+    wordwrap: false,
+    limits: { maxInputLength: attachmentLimit },
+    selectors: [
+      { selector: 'style', format: 'skip' },
+      { selector: 'img', format: 'skip' },
+      { selector: 'a', options: { ignoreHref: true } },
+    ],
+  });
 }
 
 export function selectMimeParts<Source>(root: MimePart<Source>) {
@@ -111,15 +123,7 @@ export async function readMimeBody<Source>(
     if (formatted) html.push(formatted);
   }
   return {
-    text: text.join('\n\n') || (rawHtml.length ? convert(rawHtml.join('\n'), {
-      wordwrap: false,
-      limits: { maxInputLength: attachmentLimit },
-      selectors: [
-        { selector: 'style', format: 'skip' },
-        { selector: 'img', format: 'skip' },
-        { selector: 'a', options: { ignoreHref: true } },
-      ],
-    }) : ''),
+    text: text.join('\n\n') || (rawHtml.length ? mailHtmlToText(rawHtml.join('\n')) : ''),
     html: html.length ? html.join('\n') : undefined,
   };
 }

@@ -1,21 +1,17 @@
-import { dialog } from 'electron';
-import type { BrowserWindow, OpenDialogOptions } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { stat, writeFile } from 'node:fs/promises';
 import { basename } from 'node:path';
-import { convert } from 'html-to-text';
 import { attachmentLimit, inboxFolderId, searchLimit } from '../shared/mail';
 import type {
-  AddAccountInput, InboxMessageRef, MailAccount, MailDetail, MailFolder, MailSearchInput, MailSearchResult,
+  AddAccountInput, InboxMessageRef, MailAccount, MailDetail, MailFolder, MailPage, MailSearchFilters,
+  MailSearchInput, MailSearchResult,
   MailStorageStats, MailSummary, MarkInboxReadResult, OAuthClientInput, OAuthProviderId, PickedAttachment,
   SearchCoverage, SendMailInput,
 } from '../shared/mail';
 import { MailError } from './adapter';
 import type { ImapCredential, MailAdapter, OAuthClientConfiguration, OutgoingMail } from './adapter';
-import { createImapAdapter, getImapPreset } from './adapters/imap';
-import { createGmailAdapter } from './adapters/gmail';
-import { acquireAccess, authorize } from './adapters/oauth';
-import { formatMailHtml } from './mail-html';
+import { mailHtmlToText } from './mime-parts';
+import type { NativePlatform } from './platform';
 import { publicAccount, oauthStorageKey } from './workspace';
 import type { Workspace, StoredAccount } from './workspace';
 import { emailAddress, passwordField } from './validation';
@@ -32,6 +28,9 @@ function isOAuth(provider: StoredAccount['provider']): provider is OAuthProvider
   return provider === 'outlook' || provider === 'gmail';
 }
 
+const imap = () => require('./adapters/imap') as typeof import('./adapters/imap');
+const oauth = () => require('./adapters/oauth') as typeof import('./adapters/oauth');
+
 function messageKey(accountId: string, folderId: string, messageId: string): string {
   return JSON.stringify([accountId, folderId, messageId]);
 }
@@ -44,7 +43,7 @@ export class MailClient {
 
   constructor(
     private readonly workspace: Workspace,
-    private readonly window: () => BrowserWindow,
+    private readonly native: NativePlatform,
   ) {}
 
   addAccount(input: AddAccountInput): Promise<MailAccount> {
@@ -57,16 +56,16 @@ export class MailClient {
       let credential: AccountCredential;
       if (isOAuth(provider)) {
         const configuration = await this.oauthClient(provider);
-        const authorized = await authorize(provider, configuration, input.email);
+        const authorized = await oauth().authorize(provider, configuration, (url) => this.native.openExternal(url), input.email);
         email = emailAddress(authorized.email);
         identity = authorized.identity;
         accessToken = authorized.accessToken;
         credential = { kind: 'oauth', clientId: configuration.clientId, state: authorized.state };
-        if (provider === 'outlook') connection = getImapPreset(provider, email)!;
+        if (provider === 'outlook') connection = imap().getImapPreset(provider, email)!;
       } else {
         email = input.email!;
         credential = { kind: 'password', password: input.password!, smtpPassword: input.smtpPassword };
-        connection = provider === 'custom' ? input.connection! : getImapPreset(provider, email)!;
+        connection = provider === 'custom' ? input.connection! : imap().getImapPreset(provider, email)!;
       }
 
       if (this.workspace.findAccount(provider, email, identity)) {
@@ -105,7 +104,7 @@ export class MailClient {
       let credential: AccountCredential;
       if (isOAuth(account.provider)) {
         const configuration = await this.oauthClient(account.provider);
-        const authorized = await authorize(account.provider, configuration, account.email);
+        const authorized = await oauth().authorize(account.provider, configuration, (url) => this.native.openExternal(url), account.email);
         if (authorized.identity !== account.identity) {
           throw new MailError('invalid', '浏览器中选中的账号与原邮箱不同，请重新选择原账号。');
         }
@@ -149,10 +148,32 @@ export class MailClient {
     return this.workspace.getFolders(id);
   }
 
-  getMessages(id: string | null, folderId = inboxFolderId): MailSummary[] {
+  getMessages(id: string | null, folderId = inboxFolderId, offset = 0, filters?: MailSearchFilters): MailPage {
     if (id !== null) this.folder(id, folderId);
     else if (folderId !== inboxFolderId) throw new MailError('invalid', '请先选择文件夹所属账号。');
-    return this.workspace.getMessages(id, folderId);
+    return this.workspace.getMessages(id, folderId, offset, filters);
+  }
+
+  getInboxMessageRefs(id: string | null, filters?: MailSearchFilters): InboxMessageRef[] {
+    if (id !== null) this.account(id);
+    return this.workspace.getInboxMessageRefs(id, filters);
+  }
+
+  syncInbox(id: string): Promise<void> {
+    return this.queue(id, async () => {
+      const account = this.workspace.getAccount(id);
+      if (!account) return;
+      try {
+        const adapter = await this.adapter(account);
+        await this.workspace.refreshInbox(id, (state, onBatch) => adapter.syncInbox(state, onBatch));
+        this.workspace.completeSync(id);
+      } catch (error) {
+        const message = error instanceof MailError ? error.message : '无法完成收件箱同步，请检查本机设置后重试。';
+        this.workspace.recordFolderFailure(id, inboxFolderId, message);
+        this.workspace.recordFailure(id, error instanceof MailError && error.code === 'auth' ? 'reauthorize' : 'offline', message);
+        if (!(error instanceof MailError)) throw error;
+      }
+    });
   }
 
   syncAccount(id: string, folderId?: string): Promise<MailAccount> {
@@ -165,7 +186,13 @@ export class MailClient {
       const failures: MailError[] = [];
       for (const folder of targets) {
         try {
-          await this.workspace.refreshFolder(id, folder.id, (onBatch) => adapter.scanFolder(folder, onBatch));
+          if (folder.id === inboxFolderId) {
+            await this.workspace.refreshInbox(id, (state, onBatch) => adapter.syncInbox({
+              ...state, cursor: undefined, fullySynced: true,
+            }, onBatch));
+          } else {
+            await this.workspace.refreshFolder(id, folder.id, (onBatch) => adapter.scanFolder(folder, onBatch));
+          }
         } catch (error) {
           if (!(error instanceof MailError)) throw error;
           this.workspace.recordFolderFailure(id, folder.id, error.message);
@@ -321,16 +348,11 @@ export class MailClient {
     return this.withAccount(id, async (account) => {
       const message = this.message(id, folderId, messageId);
       const adapter = await this.adapter(account);
-      const body = await adapter.readMessage(messageId, folderId, formatMailHtml);
-      const text = body.text || (body.html ? convert(body.html, {
-        wordwrap: false,
-        limits: { maxInputLength: attachmentLimit },
-        selectors: [
-          { selector: 'style', format: 'skip' },
-          { selector: 'img', format: 'skip' },
-          { selector: 'a', options: { ignoreHref: true } },
-        ],
-      }) : '');
+      const body = await adapter.readMessage(messageId, folderId, (html, images) => {
+        const { formatMailHtml } = require('./mail-html') as typeof import('./mail-html');
+        return formatMailHtml(html, images);
+      });
+      const text = body.text || (body.html ? mailHtmlToText(body.html) : '');
       return { ...body, text, message };
     });
   }
@@ -342,20 +364,15 @@ export class MailClient {
     });
     const name = basename(attachment.name).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
       .slice(0, 150).replace(/[. ]+$/, '');
-    const dialogResult = await dialog.showSaveDialog(this.window(), {
-      title: '保存邮件附件',
-      defaultPath: name || '附件',
-    });
-    if (dialogResult.canceled || !dialogResult.filePath) return false;
-    await writeFile(dialogResult.filePath, attachment.content);
+    const path = await this.native.chooseAttachmentDestination(name || '附件');
+    if (!path) return false;
+    await writeFile(path, attachment.content);
     return true;
   }
 
   async pickAttachments(): Promise<PickedAttachment[]> {
-    const options: OpenDialogOptions = { title: '选择邮件附件', properties: ['openFile', 'multiSelections'] };
-    const selection = await dialog.showOpenDialog(this.window(), options);
-    if (selection.canceled) return [];
-    const files = await Promise.all(selection.filePaths.map(async (path) => {
+    const selection = await this.native.chooseAttachments();
+    const files = await Promise.all(selection.map(async (path) => {
       const metadata = await stat(path);
       if (!metadata.isFile() || metadata.size > attachmentLimit) {
         throw new MailError('invalid', '请选择可读取的文件，单个附件大小限 20 MiB。');
@@ -476,7 +493,7 @@ export class MailClient {
         if (auth.clientId !== configuration.clientId) {
           throw new MailError('auth', '桌面 OAuth 客户端已更换，请重新授权此账号。');
         }
-        const access = await acquireAccess(provider, configuration, auth.state);
+        const access = await oauth().acquireAccess(provider, configuration, auth.state);
         if (access.state) {
           await this.workspace.setCredential(account.id, JSON.stringify({ ...auth, state: access.state }));
         }
@@ -484,16 +501,18 @@ export class MailClient {
       };
       let token = accessToken ? Promise.resolve(accessToken) : undefined;
       const getToken = () => token ??= tokenAccess();
-      return provider === 'gmail'
-        ? createGmailAdapter(getToken)
-        : createImapAdapter(account.connection!, async () => ({ kind: 'oauth', accessToken: await getToken() }));
+      if (provider === 'gmail') {
+        const { createGmailAdapter } = require('./adapters/gmail') as typeof import('./adapters/gmail');
+        return createGmailAdapter(getToken);
+      }
+      return imap().createImapAdapter(account.connection!, async () => ({ kind: 'oauth', accessToken: await getToken() }));
     }
 
     if (credential.kind !== 'password' || !account.connection) {
       throw new MailError('auth', '此账号需要重新授权。');
     }
     const password = credential;
-    return createImapAdapter(account.connection, async () => password);
+    return imap().createImapAdapter(account.connection, async () => password);
   }
 
   private withAccount<T>(id: string, work: (account: StoredAccount) => Promise<T>): Promise<T> {

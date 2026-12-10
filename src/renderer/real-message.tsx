@@ -1,5 +1,5 @@
-import { DownloadSimpleIcon, FileTextIcon, PaperclipIcon } from '@phosphor-icons/react';
-import { useEffect, useRef, useState } from 'react';
+import { DownloadSimpleIcon, FileTextIcon, MinusIcon, PaperclipIcon, PlusIcon } from '@phosphor-icons/react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode, RefObject } from 'react';
 import { isMailAnchor, isWebMailLink } from '../shared/mail-link';
 import type { MailAttachment, MailDetail, MailReadingMode } from '../shared/mail';
@@ -15,56 +15,144 @@ const emailDocument = `<!doctype html><html><head><meta charset="utf-8">
 <style>
 html,body{height:auto!important;min-height:0!important}
 :root{color-scheme:light;overflow:hidden!important}
-body{display:flow-root!important;margin:0;padding:12px 14px;color:#30352f;background:#fff;font:14px/1.8 system-ui,sans-serif;overflow-wrap:anywhere}
-img,table{max-width:100%!important}
-img{object-fit:contain}
+body{display:flow-root!important;box-sizing:border-box!important;margin:0!important;padding:16px 18px;color:#30352f;background:#fff;font:14px/1.8 system-ui,sans-serif;overflow-wrap:anywhere}
+img{max-width:100%!important;height:auto!important;object-fit:contain}
 a{color:#465600}
 pre{white-space:pre-wrap}
 </style></head><body>`;
 
-function FormattedMessage({ html, onOpenLink }: { html: string; onOpenLink: (href: string) => void }) {
-  const detach = useRef<() => void>(undefined);
+const zoomSteps = [0.25, 0.5, 0.67, 0.8, 1, 1.25, 1.5, 2];
 
-  useEffect(() => () => detach.current?.(), []);
+function FormattedMessage({ html, text, onOpenLink, toggleFormat }: {
+  html: string;
+  text: string;
+  onOpenLink: (href: string) => void;
+  toggleFormat: () => void;
+}) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const [frameDocument, setFrameDocument] = useState<Document | null>();
+  const [zoom, setZoom] = useState<number>();
+  const [scale, setScale] = useState(1);
 
-  return <iframe className="html-message" title="邮件正文" sandbox="allow-same-origin" referrerPolicy="no-referrer"
-    srcDoc={emailDocument + html + '</body></html>'} onLoad={({ currentTarget: frame }) => {
-      detach.current?.();
-      const document = frame.contentDocument;
-      if (!document?.body) return;
-      const { body } = document;
-      const observer = new ResizeObserver(() => {
-        const marginBottom = Number.parseFloat(getComputedStyle(body).marginBottom);
-        frame.style.height = `${Math.ceil(body.getBoundingClientRect().bottom + marginBottom)}px`;
-      });
-      observer.observe(body, { box: 'border-box' });
-      const activateLink = (event: MouseEvent) => {
-        const target = event.target as Node;
-        const element = target.nodeType === Node.ELEMENT_NODE ? target as Element : target.parentElement;
-        const href = element?.closest('a[href]')?.getAttribute('href');
-        if (href == null) return;
-        event.preventDefault();
-        if (!event.isTrusted) return;
-        if (!isMailAnchor(href)) {
-          onOpenLink(href);
-          return;
-        }
-        let name = href.slice(1);
-        try {
-          name = decodeURIComponent(name);
-        } catch (error) {
-          if (!(error instanceof URIError)) throw error;
-        }
-        const anchor = name ? document.getElementById(name)
-          ?? Array.from(document.getElementsByName(name)).find(element => element.tagName === 'A') : body;
-        anchor?.scrollIntoView();
-      };
-      document.addEventListener('click', activateLink, true);
-      detach.current = () => {
-        observer.disconnect();
-        document.removeEventListener('click', activateLink, true);
-      };
-    }} />;
+  useLayoutEffect(() => {
+    if (!frameDocument) return;
+    const viewport = viewportRef.current!;
+    const canvas = canvasRef.current!;
+    const frame = frameRef.current!;
+    const { body, documentElement } = frameDocument;
+    const fitRules = frameDocument.createElement('style');
+    if (zoom === undefined) {
+      fitRules.textContent = 'html:root body :is(table,div,center){min-width:0!important;max-width:100%!important}'
+        + 'html:root body :is(td,th){min-width:0!important;max-width:100%!important}';
+      frameDocument.head.append(fitRules);
+    }
+    let viewportWidth = 0;
+    let displayScale = 1;
+
+    function resizeHeight() {
+      const height = Math.ceil(Math.max(body.scrollHeight, body.getBoundingClientRect().bottom));
+      frame.style.height = `${height}px`;
+      canvas.style.height = `${Math.ceil(height * displayScale)}px`;
+    }
+
+    function measure() {
+      viewportWidth = viewport.clientWidth;
+      if (viewportWidth === 0) return;
+      // Let responsive mail lay out at the available width before measuring fixed-width content.
+      frame.style.width = `${viewportWidth}px`;
+      const contentWidth = Math.max(viewportWidth, documentElement.scrollWidth);
+      frame.style.width = `${contentWidth}px`;
+      displayScale = zoom ?? Math.min(1, viewportWidth / contentWidth);
+      frame.style.transform = `scale(${displayScale})`;
+      canvas.style.width = `${Math.floor(contentWidth * displayScale)}px`;
+      if (zoom === undefined) viewport.scrollLeft = 0;
+      setScale(displayScale);
+      resizeHeight();
+    }
+
+    measure();
+    const viewportObserver = new ResizeObserver(() => {
+      if (viewportWidth !== viewport.clientWidth) measure();
+    });
+    viewportObserver.observe(viewport);
+    const bodyObserver = new ResizeObserver(resizeHeight);
+    bodyObserver.observe(body, { box: 'border-box' });
+    frameDocument.addEventListener('load', measure, true);
+    return () => {
+      viewportObserver.disconnect();
+      bodyObserver.disconnect();
+      frameDocument.removeEventListener('load', measure, true);
+      fitRules.remove();
+    };
+  }, [frameDocument, zoom]);
+
+  useEffect(() => {
+    if (!frameDocument) return;
+    const activateLink = (event: MouseEvent) => {
+      const target = event.target as Node;
+      const element = target.nodeType === Node.ELEMENT_NODE ? target as Element : target.parentElement;
+      const href = element?.closest('a[href]')?.getAttribute('href');
+      if (href == null) return;
+      event.preventDefault();
+      if (!event.isTrusted || event.button > 1) return;
+      if (!isMailAnchor(href)) {
+        onOpenLink(href);
+        return;
+      }
+      let name = href.slice(1);
+      try {
+        name = decodeURIComponent(name);
+      } catch (error) {
+        if (!(error instanceof URIError)) throw error;
+      }
+      const anchor = name ? frameDocument.getElementById(name)
+        ?? Array.from(frameDocument.getElementsByName(name)).find(element => element.tagName === 'A') : frameDocument.body;
+      anchor?.scrollIntoView({ block: 'start' });
+    };
+    frameDocument.addEventListener('click', activateLink, true);
+    frameDocument.addEventListener('auxclick', activateLink, true);
+    return () => {
+      frameDocument.removeEventListener('click', activateLink, true);
+      frameDocument.removeEventListener('auxclick', activateLink, true);
+    };
+  }, [frameDocument, onOpenLink]);
+
+  const currentScale = zoom ?? scale;
+  const percent = Math.round(currentScale * 100);
+  const smaller = zoomSteps.filter((step) => step < currentScale).at(-1);
+  const larger = zoomSteps.find((step) => step > currentScale);
+
+  if (frameDocument === null) return <>
+    <p className="form-error body-display" role="status">无法显示格式化正文。{text && '已切换为纯文本。'}</p>
+    {text && <PlainMessage text={text} onOpenLink={onOpenLink} />}
+  </>;
+
+  return <>
+    <div className="body-display body-toolbar" role="group" aria-label="正文显示">
+      <button className="quiet-button" type="button" aria-pressed={zoom === undefined} onClick={() => setZoom(undefined)}>适合宽度</button>
+      <div className="zoom-controls">
+        <button className="icon-button" type="button" aria-label="缩小正文" title="缩小正文" disabled={smaller === undefined} onClick={() => setZoom(smaller)}>
+          <MinusIcon size={15} aria-hidden="true" />
+        </button>
+        <button className="zoom-value" type="button" aria-label={`${percent}%，恢复原始大小`} onClick={() => setZoom(1)} title="恢复原始大小">{percent}%</button>
+        <button className="icon-button" type="button" aria-label="放大正文" title="放大正文" disabled={larger === undefined} onClick={() => setZoom(larger)}>
+          <PlusIcon size={15} aria-hidden="true" />
+        </button>
+      </div>
+      {text && <button className="quiet-button text-mode-button" type="button" onClick={toggleFormat}>查看纯文本</button>}
+    </div>
+    <div className="formatted-message" ref={viewportRef}>
+      <div className="formatted-canvas" ref={canvasRef}>
+        <iframe ref={frameRef} className="html-message" title="邮件正文" sandbox="allow-same-origin" referrerPolicy="no-referrer"
+          srcDoc={emailDocument + html + '</body></html>'} onLoad={({ currentTarget }) => {
+            const document = currentTarget.contentDocument;
+            setFrameDocument(document?.URL === 'about:srcdoc' && document.body ? document : null);
+          }} />
+      </div>
+    </div>
+  </>;
 }
 
 const plainUrl = /\bhttps?:\/\/[^\s\u0000-\u001f\u007f<>"“”‘’。；，、！？（）【】「」『』]+/giu;
@@ -93,7 +181,7 @@ function MessageBody({ html, text, readingMode }: Pick<MailDetail, 'html' | 'tex
   const [formatted, setFormatted] = useState(readingMode === 'html');
   const [linkError, setLinkError] = useState('');
 
-  async function openLink(href: string) {
+  const openLink = useCallback(async (href: string) => {
     if (!isWebMailLink(href)) return;
     setLinkError('');
     try {
@@ -101,16 +189,17 @@ function MessageBody({ html, text, readingMode }: Pick<MailDetail, 'html' | 'tex
     } catch (cause) {
       setLinkError(mailError(cause, '无法在默认浏览器中打开链接，请重试。'));
     }
-  }
+  }, []);
 
   return <>
     {linkError && <p className="form-error" role="alert" style={{ position: 'sticky', top: 0, zIndex: 1,
       padding: '4px 0', backgroundColor: 'var(--ground)' }}>{linkError}</p>}
-    {html && text && <button type="button" className="quiet-button body-display"
-      onClick={() => setFormatted(!formatted)}>{formatted ? '查看纯文本' : '查看格式化正文'}</button>}
-    {html && (formatted || !text) ? <FormattedMessage html={html} onOpenLink={openLink} />
-      : text ? <PlainMessage text={text} onOpenLink={openLink} />
-      : <p className="message-body">此邮件没有正文。</p>}
+    {html && (formatted || !text) ? <FormattedMessage html={html} text={text} onOpenLink={openLink} toggleFormat={() => setFormatted(false)} />
+      : text ? <>
+        {html && <div className="body-display"><button type="button" className="quiet-button"
+          onClick={() => setFormatted(true)}>查看格式化正文</button></div>}
+        <PlainMessage text={text} onOpenLink={openLink} />
+      </> : <p className="message-body">此邮件没有正文。</p>}
   </>;
 }
 

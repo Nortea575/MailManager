@@ -1,8 +1,10 @@
-import { simpleParser, type EmailAddress } from 'mailparser';
-import MailComposer from 'nodemailer/lib/mail-composer';
+import { domainToUnicode } from 'node:url';
+import libmime from 'libmime';
+import type { EmailAddress } from 'mailparser';
+import addressparser from 'nodemailer/lib/addressparser';
 import { parseHeaderValue } from 'nodemailer/lib/mime-funcs';
 import { inboxFolder, searchLimit, type MailAddress, type MailFolder, type MailSearchFilters, type MessageHeader } from '../../shared/mail';
-import { MailError, type AdapterSearchResult, type MailAdapter } from '../adapter';
+import { inboxSeedLimit, MailError, type AdapterSearchResult, type MailAdapter } from '../adapter';
 import { readMimeBody, selectMimeParts, type MimePart } from '../mime-parts';
 
 const gmailApi = 'https://gmail.googleapis.com/gmail/v1/users/me/';
@@ -16,6 +18,7 @@ const systemFolders: MailFolder[] = [
   { id: 'TRASH', name: '废纸篓', kind: 'trash', canMoveFrom: false, canMoveTo: false },
 ];
 const spamAndTrash = new Set(['SPAM', 'TRASH']);
+const encodedWord = /=\?[^?]+\?[bq]\?[^?]*\?=/iu;
 
 interface GmailHeader {
   name: string;
@@ -49,6 +52,22 @@ interface GmailMessage {
 
 interface GmailMessagePage {
   messages?: { id: string }[];
+  nextPageToken?: string;
+}
+
+interface GmailHistoryChange {
+  message: { id: string; labelIds?: string[] };
+  labelIds?: string[];
+}
+
+interface GmailHistoryPage {
+  historyId?: string;
+  history?: {
+    messagesAdded?: GmailHistoryChange[];
+    messagesDeleted?: GmailHistoryChange[];
+    labelsAdded?: GmailHistoryChange[];
+    labelsRemoved?: GmailHistoryChange[];
+  }[];
   nextPageToken?: string;
 }
 
@@ -168,6 +187,7 @@ async function listMessageIds(accessToken: string, query: string, labelId: strin
 const parsedHeaderNames = new Set(['from', 'subject', 'to', 'cc', 'reply-to', 'message-id', 'references', 'date']);
 
 async function parseHeaders(part?: GmailPart) {
+  const { simpleParser } = require('mailparser') as typeof import('mailparser');
   const source = (part?.headers ?? [])
     .filter(({ name }) => parsedHeaderNames.has(name.toLowerCase()))
     .map(({ name, value }) => `${name}: ${value.replace(/[\r\n]+[ \t]*/g, ' ')}`)
@@ -181,8 +201,35 @@ function addresses(values: EmailAddress[]): MailAddress[] {
     : address ? [{ address, name: name || undefined }] : []);
 }
 
-function header(part: GmailPart, name: string) {
-  return part.headers?.find((value) => value.name.toLowerCase() === name)?.value ?? '';
+function header(part: GmailPart | undefined, name: string) {
+  return part?.headers?.find((value) => value.name.toLowerCase() === name)?.value ?? '';
+}
+
+function unfoldedHeader(part: GmailPart | undefined, name: string): string {
+  return header(part, name).replace(/[\r\n]+[ \t]*/g, ' ').trim();
+}
+
+function decodedWords(value: string): string {
+  try {
+    return libmime.decodeWords(value);
+  } catch {
+    return value;
+  }
+}
+
+function summarySender(part: GmailPart | undefined): MailAddress {
+  for (const { name, address: raw } of addressparser(unfoldedHeader(part, 'from'), { flatten: true })) {
+    const address = decodedWords(raw);
+    // Decoded display names remain names. Accept an encoded address only when it decodes to a single addr-spec.
+    if (!address || (encodedWord.test(raw) && (!/^[^\s@]+@[^\s@]+$/u.test(address) || address.includes('=?')))) continue;
+    const at = address.lastIndexOf('@');
+    const domain = address.slice(at + 1);
+    return {
+      address: domain.startsWith('xn--') ? address.slice(0, at + 1) + (domainToUnicode(domain) || domain) : address,
+      name: name.trim() ? decodedWords(name.trim()) : undefined,
+    };
+  }
+  return { address: '' };
 }
 
 function mimePart(part: GmailPart): MimePart<GmailPart> {
@@ -243,16 +290,66 @@ interface MessageHeaderScope {
   before?: number;
 }
 
+function mimeMetadata(depth: number): string {
+  const fields = 'mimeType,filename,headers';
+  return depth ? `${fields},parts(${mimeMetadata(depth - 1)})` : fields;
+}
+
+function gmailHistoryId(id: string | undefined): string {
+  if (!id || !/^[1-9]\d*$/u.test(id)) throw new MailError('network', 'Gmail 未返回有效的收件箱同步位置。');
+  return id;
+}
+
+async function readInboxHistory(accessToken: string, startHistoryId: string) {
+  const changed = new Set<string>();
+  const relabeled = new Set<string>();
+  const deleted = new Set<string>();
+  const tokens = new Set<string>();
+  const params = new URLSearchParams({
+    startHistoryId, maxResults: '500',
+    fields: 'historyId,nextPageToken,history(messagesAdded(message(id,labelIds)),messagesDeleted(message(id)),labelsAdded(message(id),labelIds),labelsRemoved(message(id),labelIds))',
+  });
+  for (;;) {
+    // Label-filtered history can omit changes that removed the INBOX label.
+    const page = await gmailRequest<GmailHistoryPage>(accessToken, `history?${params}`);
+    for (const history of page.history ?? []) {
+      for (const { message } of history.messagesAdded ?? []) {
+        if (!message.labelIds || message.labelIds.includes(inboxFolder.id)) changed.add(message.id);
+      }
+      for (const { message, labelIds } of [...(history.labelsAdded ?? []), ...(history.labelsRemoved ?? [])]) {
+        if (labelIds?.some(label => label === inboxFolder.id || spamAndTrash.has(label))) {
+          changed.add(message.id);
+        } else if (labelIds?.includes('UNREAD')) {
+          relabeled.add(message.id);
+        }
+      }
+      for (const { message } of history.messagesDeleted ?? []) deleted.add(message.id);
+    }
+    if (!page.nextPageToken) {
+      const historyId = gmailHistoryId(page.historyId);
+      if (BigInt(historyId) < BigInt(startHistoryId)) {
+        throw new MailError('network', 'Gmail 返回的收件箱同步位置早于本地记录。');
+      }
+      return { historyId, changed, relabeled, deleted };
+    }
+    if (tokens.has(page.nextPageToken)) throw new MailError('network', 'Gmail 返回了重复的收件箱变更分页标记。');
+    tokens.add(page.nextPageToken);
+    params.set('pageToken', page.nextPageToken);
+  }
+}
+
 async function messageHeaders(
-  accessToken: string, ids: string[], attachedIds: ReadonlySet<string>,
+  accessToken: string, ids: string[], attachedIds: ReadonlySet<string> | undefined,
   { folder, possibleFolders, read, since, before }: MessageHeaderScope,
 ): Promise<MessageHeader[]> {
   const labelId = folder && folder.kind !== 'all' ? folder.id : undefined;
   const messages: MessageHeader[] = [];
-  const params = new URLSearchParams({
+  const params = attachedIds ? new URLSearchParams({
     format: 'metadata', fields: 'id,labelIds,internalDate,snippet,sizeEstimate,payload(headers)',
+  }) : new URLSearchParams({
+    format: 'full', fields: `id,labelIds,internalDate,snippet,sizeEstimate,payload(${mimeMetadata(8)})`,
   });
-  for (const name of ['From', 'Subject', 'Date']) params.append('metadataHeaders', name);
+  if (attachedIds) for (const name of ['From', 'Subject', 'Date']) params.append('metadataHeaders', name);
 
   for (let offset = 0; offset < ids.length; offset += 8) {
     const batch = await Promise.all(ids.slice(offset, offset + 8).map(async (id): Promise<MessageHeader | null> => {
@@ -268,9 +365,11 @@ async function messageHeaders(
 
       const unread = labels.includes('UNREAD');
       if ((read === 'read' && unread) || (read === 'unread' && !unread)) return null;
-      const parsed = await parseHeaders(message.payload);
-      const received = message.internalDate ? Number(message.internalDate) : parsed.date?.getTime();
-      if (received === undefined || !Number.isFinite(received)) {
+      const dateHeader = unfoldedHeader(message.payload, 'date');
+      const parsedDate = Date.parse(dateHeader);
+      const received = message.internalDate ? Number(message.internalDate) : dateHeader ?
+        Number.isNaN(parsedDate) ? Date.now() : parsedDate : NaN;
+      if (!Number.isFinite(received)) {
         throw new MailError('network', 'Gmail 返回的邮件缺少有效收件时间。');
       }
       if ((since !== undefined && received < since) || (before !== undefined && received >= before)) return null;
@@ -279,11 +378,11 @@ async function messageHeaders(
       const size = message.sizeEstimate;
       return {
         id,
-        sender: addresses(parsed.from?.value ?? [])[0] ?? { address: '' },
-        subject: parsed.subject ?? '',
+        sender: summarySender(message.payload),
+        subject: decodedWords(unfoldedHeader(message.payload, 'subject')),
         receivedAt: new Date(received).toISOString(),
         unread,
-        hasAttachments: attachedIds.has(id),
+        hasAttachments: attachedIds ? attachedIds.has(id) : Boolean(message.payload && selectMimeParts(mimePart(message.payload)).attachments.length),
         folder: location.name,
         folderId: location.id,
         preview: message.snippet,
@@ -366,6 +465,40 @@ export function createGmailAdapter(getAccessToken: () => Promise<string>): MailA
         const headers = await messageHeaders(accessToken, ids, attachedIds, { folder, read: 'all' });
         if (headers.length) onBatch(headers);
       }
+    },
+
+    async syncInbox(state, onBatch) {
+      const accessToken = await getAccessToken();
+      const old = state.cursor?.kind === 'gmail' ? state.cursor : undefined;
+      const history = old && await readInboxHistory(accessToken, old.historyId).catch((error: unknown) => {
+        if (error instanceof MailError && error.code === 'missing') return undefined;
+        throw error;
+      });
+      if (!history) {
+        // Checkpoint before listing so the next pass can replay changes made during the scan.
+        const profile = await gmailRequest<{ historyId?: string }>(accessToken, 'profile?fields=historyId');
+        const historyId = gmailHistoryId(profile.historyId);
+        // An expired cursor requires rebuilding the index to remove messages that left INBOX.
+        const full = state.fullySynced || Boolean(old);
+        let more = false;
+        for await (const page of messageIdPages(accessToken, '', inboxFolder.id, full ? Infinity : inboxSeedLimit, 100)) {
+          more = page.more;
+          onBatch({ headers: await messageHeaders(accessToken, page.ids, undefined, { folder: inboxFolder, read: 'all' }) });
+        }
+        return { cursor: { kind: 'gmail', historyId }, replace: true, fullySynced: !more };
+      }
+
+      for (const id of history.relabeled) if (state.contains(id)) history.changed.add(id);
+      for (const id of history.deleted) history.changed.delete(id);
+      if (history.deleted.size) onBatch({ removed: [...history.deleted] });
+      const ids = [...history.changed];
+      for (let offset = 0; offset < ids.length; offset += 100) {
+        const batch = ids.slice(offset, offset + 100);
+        const headers = await messageHeaders(accessToken, batch, undefined, { folder: inboxFolder, read: 'all' });
+        const indexed = new Set(headers.map(({ id }) => id));
+        onBatch({ headers, removed: batch.filter(id => !indexed.has(id)) });
+      }
+      return { cursor: { kind: 'gmail', historyId: history.historyId }, replace: false, fullySynced: state.fullySynced };
     },
 
     async search(filters, folder, limit) {
@@ -452,6 +585,7 @@ export function createGmailAdapter(getAccessToken: () => Promise<string>): MailA
       const accessToken = await getAccessToken();
       let raw: Buffer;
       try {
+        const MailComposer = require('nodemailer/lib/mail-composer') as typeof import('nodemailer/lib/mail-composer').default;
         const reply = message.reply;
         const references = [...new Set([...(reply?.references ?? []), ...(reply?.messageId ? [reply.messageId] : [])])];
         const mime = new MailComposer({

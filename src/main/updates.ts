@@ -1,115 +1,133 @@
-import { app, net } from 'electron';
-import { NsisUpdater } from 'electron-updater';
-import { gt, parse } from 'semver';
+import { createHash } from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { mkdir, readdir, rename, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { gt, lte, parse } from 'semver';
 import type { AppUpdateInfo } from '../shared/mail';
 import { MailError } from './adapter';
+import type { NativePlatform } from './platform';
 
-const releaseApiUrl = 'https://api.github.com/repos/Nortea575/MailManager/releases/latest';
+const releaseRepo = 'Nortea575/MailManager';
+const releaseApi = `https://api.github.com/repos/${releaseRepo}/releases/latest`;
 
-interface GitHubRelease {
-  tag_name?: unknown;
-  draft?: unknown;
-  prerelease?: unknown;
-  assets?: unknown;
+interface Installer {
+  version: string;
+  filename: string;
+  size: number;
+  sha256: string;
+  url: string;
 }
 
-async function readLatestRelease() {
-  const signal = AbortSignal.timeout(10_000);
-  let release: GitHubRelease | null;
+async function latestInstaller(fetchRelease: typeof fetch, currentVersion: string): Promise<Installer | null> {
+  const response = await fetchRelease(releaseApi, {
+    headers: { Accept: 'application/vnd.github+json' },
+    redirect: 'error',
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (response.status === 404) throw new MailError('missing', 'GitHub 暂无可用的发布版本。');
+  if (!response.ok) throw new MailError('network', `GitHub 返回 HTTP ${response.status}，请稍后重试。`);
+  const release = await response.json() as {
+    tag_name?: unknown;
+    draft?: unknown;
+    prerelease?: unknown;
+    assets?: { name: unknown; state: unknown; size: unknown; digest: unknown }[];
+  };
+  const version = typeof release?.tag_name === 'string' ? parse(release.tag_name) : null;
+  if (!version || version.prerelease.length || release.tag_name !== 'v' + version.version ||
+    release.draft !== false || release.prerelease !== false) {
+    throw new MailError('missing', 'GitHub 返回的发布信息缺少有效的稳定版本。');
+  }
+  if (!gt(version, currentVersion)) return null;
 
+  const filename = `MailManager-${version.version}-Windows-x64-Setup.exe`;
+  const asset = Array.isArray(release.assets) ? release.assets.find(item => item?.name === filename) : undefined;
+  if (!asset || asset.state !== 'uploaded' || typeof asset.size !== 'number' ||
+    !Number.isSafeInteger(asset.size) || asset.size <= 0 ||
+    typeof asset.digest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(asset.digest)) {
+    throw new MailError('missing', '此版本缺少可校验的 Windows x64 安装包，请稍后重试。');
+  }
+  return {
+    version: version.version, filename, size: asset.size, sha256: asset.digest.slice(7),
+    url: `https://github.com/${releaseRepo}/releases/download/${release.tag_name}/${filename}`,
+  };
+}
+
+async function verifyInstaller(path: string, asset: Installer): Promise<boolean> {
+  const hash = createHash('sha256');
+  let size = 0;
   try {
-    const response = await net.fetch(releaseApiUrl, {
-      headers: { Accept: 'application/vnd.github+json' },
-      credentials: 'omit',
-      redirect: 'error',
-      signal,
-    });
-    if (response.status === 404) return null;
-    if (!response.ok) throw new MailError('network', `GitHub 返回 HTTP ${response.status}，请稍后重试。`);
-    release = await response.json() as GitHubRelease | null;
+    for await (const chunk of createReadStream(path)) {
+      size += chunk.length;
+      if (size > asset.size) return false;
+      hash.update(chunk);
+    }
+    return size === asset.size && hash.digest('hex') === asset.sha256;
   } catch (error) {
-    if (error instanceof MailError) throw error;
-    throw new MailError('network', signal.aborted
-      ? '检查更新超时。请稍后重试。'
-      : '无法读取 GitHub 发布信息。请检查网络后重试。');
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
   }
-
-  const tag = release?.tag_name;
-  const latest = typeof tag === 'string' ? parse(tag) : null;
-  if (!latest || latest.prerelease.length || release?.draft !== false || release.prerelease !== false) {
-    throw new MailError('network', 'GitHub 返回的发布信息缺少有效的稳定版本。');
-  }
-
-  const latestVersion = latest.build.length ? `${latest.version}+${latest.build.join('.')}` : latest.version;
-  const installer = `MailManager-${latestVersion}-Windows-x64-Setup.exe`;
-  const asset = Array.isArray(release.assets) && release.assets.find(
-    (asset) => asset?.name === installer && asset.state === 'uploaded' && Number.isSafeInteger(asset.size) && asset.size > 0,
-  );
-  if (!asset) {
-    throw new MailError('missing', '此版本缺少 Windows x64 安装包，请稍后重试。');
-  }
-
-  return { tag: latest.raw, version: latestVersion, installer, size: asset.size as number };
 }
 
 export class AppUpdates {
-  private readonly currentVersion = app.getVersion();
-  private state: AppUpdateInfo = { status: 'idle', currentVersion: this.currentVersion };
+  private state: AppUpdateInfo;
+  private installer: Installer | null = null;
+  private readonly pendingFolder: string;
 
   constructor(
+    private readonly currentVersion: string,
+    private readonly cacheFolder: string,
+    private readonly desktop: Pick<NativePlatform, 'installUpdate'>,
     private readonly notify: (state: AppUpdateInfo) => void,
-    private readonly updater = new NsisUpdater(),
+    private readonly fetchRelease = fetch,
   ) {
-    updater.autoDownload = false;
-    updater.autoInstallOnAppQuit = false;
-    updater.allowPrerelease = false;
-    updater.allowDowngrade = false;
-    updater.disableWebInstaller = true;
-    updater.logger = null;
-
-    updater.on('download-progress', ({ percent }) => {
-      if (this.state.status !== 'downloading' || !Number.isFinite(percent)) return;
-      const progress = Math.max(0, Math.min(100, Math.floor(percent)));
-      if (progress !== this.state.percent) this.setState({ ...this.state, percent: progress });
-    });
-    updater.on('error', () => {
-      if (this.state.status === 'installing') {
-        this.setState({ ...this.state, status: 'downloaded', error: '无法启动更新安装，请重试。' });
-      }
-    });
+    this.state = { status: 'idle', currentVersion };
+    this.pendingFolder = join(cacheFolder, 'pending');
   }
 
   getState(): AppUpdateInfo {
     return this.state;
   }
 
-  async check(): Promise<null> {
-    if (process.platform !== 'win32' || process.arch !== 'x64' || !this.updater.isUpdaterActive()) {
-      throw new MailError('config', '请在 Windows x64 安装版中检查更新。');
+  async cleanupInstalled(): Promise<void> {
+    try {
+      const names = await readdir(this.pendingFolder).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+      });
+      const oldFiles = names.filter(name => {
+        const match = /^MailManager-(\d+\.\d+\.\d+)-Windows-x64-Setup\.exe(?:\.download)?$/u.exec(name);
+        return match && lte(match[1], this.currentVersion);
+      });
+      await Promise.all([
+        ...oldFiles.map(name => rm(join(this.pendingFolder, name), { force: true })),
+        rm(join(this.cacheFolder, 'installer.exe'), { force: true }),
+      ]);
+    } catch {
+      if (this.state.status === 'idle') {
+        this.setState({ ...this.state, error: '暂未清理旧版更新缓存。' });
+      }
     }
+  }
+
+  async check(): Promise<null> {
     if (['checking', 'downloading', 'downloaded', 'installing'].includes(this.state.status)) return null;
 
     const currentVersion = this.currentVersion;
     this.setState({ status: 'checking', currentVersion });
     try {
-      const release = await readLatestRelease();
-      if (!release || !gt(release.version, currentVersion)) {
-        this.setState({ status: release ? 'current' : 'unpublished', currentVersion });
+      this.installer = await latestInstaller(this.fetchRelease, currentVersion);
+      if (!this.installer) {
+        this.setState({ status: 'current', currentVersion });
         return null;
       }
-      const result = await this.updater.checkForUpdates();
-      const manifest = result?.updateInfo;
-      const files = manifest?.files;
-      const file = Array.isArray(files) && files.length === 1 ? files[0] : undefined;
-      if (!result?.isUpdateAvailable || !manifest || !('tag' in manifest) || manifest.tag !== release.tag ||
-        manifest.version !== release.version || 'packages' in manifest || file?.url !== release.installer ||
-        file.size !== release.size || typeof file.sha512 !== 'string' || !/^[A-Za-z0-9+/]{86}==$/.test(file.sha512)) {
-        throw new MailError('missing', '发布信息与 Windows 安装包不一致，请稍后重新检查。');
-      }
-      this.setState({ status: 'available', currentVersion, latestVersion: release.version });
+      const { version: latestVersion, filename } = this.installer;
+      const downloaded = await verifyInstaller(join(this.pendingFolder, filename), this.installer);
+      this.setState({ status: downloaded ? 'downloaded' : 'available', currentVersion, latestVersion });
       return null;
     } catch (cause) {
-      const error = cause instanceof MailError ? cause : new MailError('network', '无法读取更新文件，请稍后重试。');
+      const error = cause instanceof MailError ? cause : new MailError('network', '无法读取更新信息，请稍后重试。');
       this.setState({ status: 'idle', currentVersion, error: error.message });
       throw error;
     }
@@ -117,31 +135,75 @@ export class AppUpdates {
 
   async download(): Promise<null> {
     if (this.state.status === 'downloading') return null;
-    if (this.state.status !== 'available') throw new MailError('invalid', '请先检查是否有可下载的更新。');
+    const asset = this.installer;
+    if (this.state.status !== 'available' || !asset) throw new MailError('invalid', '请先检查是否有可下载的更新。');
 
-    const { currentVersion, latestVersion } = this.state;
-    this.setState({ status: 'downloading', currentVersion, latestVersion, percent: null });
+    const currentVersion = this.currentVersion;
+    const latestVersion = asset.version;
+    const path = join(this.pendingFolder, asset.filename);
+    const partial = path + '.download';
+    this.setState({ status: 'downloading', currentVersion, latestVersion, percent: 0 });
     try {
-      await this.updater.downloadUpdate();
+      await mkdir(this.pendingFolder, { recursive: true });
+      const response = await this.fetchRelease(asset.url, { signal: AbortSignal.timeout(10 * 60_000) });
+      if (!response.ok || !response.body) throw new MailError('network', '下载更新失败，请重试。');
+      const expectedHost = new URL(response.url || asset.url);
+      if (expectedHost.protocol !== 'https:' ||
+        !['github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'].includes(expectedHost.hostname)) {
+        await response.body.cancel();
+        throw new MailError('network', '更新包下载地址无效。');
+      }
+      let received = 0;
+      let percent = 0;
+      const hash = createHash('sha256');
+      await pipeline(Readable.fromWeb(response.body as unknown as import('node:stream/web').ReadableStream), new Transform({
+        transform: (chunk: Buffer, _encoding, next) => {
+          received += chunk.length;
+          if (received > asset.size) return next(new MailError('network', '更新包大小校验失败。'));
+          hash.update(chunk);
+          const progress = Math.min(99, Math.floor(received * 100 / asset.size));
+          if (progress !== percent) {
+            percent = progress;
+            this.setState({ status: 'downloading', currentVersion, latestVersion, percent });
+          }
+          next(null, chunk);
+        },
+      }), createWriteStream(partial));
+      if (received !== asset.size || hash.digest('hex') !== asset.sha256) {
+        throw new MailError('network', '更新包校验失败，请重新下载。');
+      }
+      await rename(partial, path);
       this.setState({ status: 'downloaded', currentVersion, latestVersion });
     } catch (cause) {
-      const code = (cause as NodeJS.ErrnoException | undefined)?.code;
-      const error = new MailError('network', code === 'ERR_CHECKSUM_MISMATCH' || code === 'ERR_UPDATER_INVALID_SIGNATURE'
-        ? '更新包校验失败，请重新下载。'
-        : '下载更新失败，请重试。');
+      await rm(partial, { force: true }).catch(() => {
+        // The next attempt opens the same temporary file for writing.
+      });
+      const error = cause instanceof MailError ? cause : new MailError('network', '下载更新失败，请重试。');
       this.setState({ status: 'available', currentVersion, latestVersion, error: error.message });
       throw error;
     }
     return null;
   }
 
-  install(): null {
+  async install(): Promise<null> {
     if (this.state.status === 'installing') return null;
-    if (this.state.status !== 'downloaded') throw new MailError('invalid', '请先下载更新。');
+    const asset = this.installer;
+    if (this.state.status !== 'downloaded' || !asset) throw new MailError('invalid', '请先下载更新。');
 
     const { currentVersion, latestVersion } = this.state;
     this.setState({ status: 'installing', currentVersion, latestVersion });
-    this.updater.quitAndInstall(true, true);
+    const path = join(this.pendingFolder, asset.filename);
+    if (!await verifyInstaller(path, asset).catch(() => false)) {
+      this.setState({ status: 'available', currentVersion, latestVersion, error: '更新包校验失败，请重新下载。' });
+      throw new MailError('invalid', '更新包校验失败，请重新下载。');
+    }
+    try {
+      await this.desktop.installUpdate(path);
+    } catch {
+      const error = new MailError('storage', '无法启动更新安装，请重试。');
+      this.setState({ status: 'downloaded', currentVersion, latestVersion, error: error.message });
+      throw error;
+    }
     return null;
   }
 

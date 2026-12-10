@@ -35,6 +35,32 @@ export interface InboxReadOutcome {
   error?: string;
 }
 
+export const inboxSeedLimit = 200;
+
+export type InboxCursor =
+  | { kind: 'imap'; uidValidity: string; uidNext: number; exists: number; modSeq?: string }
+  | { kind: 'gmail'; historyId: string };
+
+export interface InboxChanges {
+  headers?: MessageHeader[];
+  removed?: string[];
+  flags?: { id: string; unread: boolean }[];
+  retain?: string[];
+}
+
+export interface InboxSyncState {
+  cursor: InboxCursor | undefined;
+  fullySynced: boolean;
+  recentIds: () => string[];
+  contains: (id: string) => boolean;
+}
+
+export interface InboxSyncResult {
+  cursor: InboxCursor;
+  replace: boolean;
+  fullySynced: boolean;
+}
+
 export interface InlineMailImage {
   contentId: string;
   contentType: string;
@@ -50,6 +76,7 @@ export interface MailAdapter {
   listFolders(): Promise<MailFolder[]>;
   listFolder(folder: MailFolder, since: Date, limit: number): Promise<MessageHeader[]>;
   scanFolder(folder: MailFolder, onBatch: (headers: MessageHeader[]) => void): Promise<void>;
+  syncInbox(state: InboxSyncState, onBatch: (changes: InboxChanges) => void): Promise<InboxSyncResult>;
   getStorageQuota?(): Promise<{ usedBytes: number; limitBytes?: number } | null>;
   readMessage(id: string, folderId?: string, formatHtml?: FormatMailHtml): Promise<MessageBody>;
   readAttachment(messageId: string, attachmentId: string, folderId?: string): Promise<{ name: string; content: Buffer }>;

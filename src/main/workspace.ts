@@ -1,13 +1,49 @@
-import { app, safeStorage } from 'electron';
 import { mkdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { SQLOutputValue } from 'node:sqlite';
+import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import { defaultPaneWidths, inboxFolder, inboxFolderId } from '../shared/mail';
 import type {
-  AccountGrouping, MailAccount, MailConnection, MailFolder, MailReadingMode, MailSummary, MailTheme, MessageHeader,
+  AccountGrouping, InboxMessageRef, MailAccount, MailConnection, MailFolder, MailPage, MailReadingMode,
+  MailSearchFilters, MailSummary, MailTheme, MessageHeader,
   MailStorageStats, OAuthProviderId, PaneWidths, ProviderId, WorkspaceState,
 } from '../shared/mail';
+import { inboxSeedLimit } from './adapter';
+import type { InboxChanges, InboxCursor, InboxSyncResult, InboxSyncState } from './adapter';
+import type { CredentialStorage } from './platform';
+
+const messagePageSize = 200;
+
+function messageSelection(id: string | null, folderId: string, filters?: MailSearchFilters) {
+  const clauses = ['folder_id = ?'];
+  const params: SQLInputValue[] = [folderId];
+  if (id !== null) {
+    clauses.push('account_id = ?');
+    params.push(id);
+  }
+  if (filters?.since) {
+    clauses.push('received_at >= ?');
+    params.push(filters.since);
+  }
+  if (filters?.before) {
+    clauses.push('received_at < ?');
+    params.push(filters.before);
+  }
+  if (filters?.read === 'read' || filters?.read === 'unread') {
+    clauses.push(`json_extract(header, '$.unread') = ?`);
+    params.push(Number(filters.read === 'unread'));
+  }
+  const sender = `COALESCE(NULLIF(json_extract(header, '$.sender.name'), ''), NULLIF(json_extract(header, '$.sender.address'), ''), '未知发件人') || ' ' || COALESCE(json_extract(header, '$.sender.address'), '')`;
+  const subject = `COALESCE(NULLIF(json_extract(header, '$.subject'), ''), '（无主题）')`;
+  for (const [query, expression] of [
+    [filters?.sender, sender], [filters?.subject, subject], [filters?.keyword, `${sender} || ' ' || ${subject}`],
+  ]) {
+    if (!query?.trim()) continue;
+    clauses.push(`mail_matches(${expression}, ?)`);
+    params.push(query.trim().toLowerCase());
+  }
+  return { where: clauses.join(' AND '), params };
+}
 
 export interface StoredAccount extends MailAccount {
   connection: MailConnection | null;
@@ -41,12 +77,21 @@ export class Workspace {
   private readonly database: DatabaseSync;
   private readonly databasePath: string;
 
-  constructor(userData: string) {
+  constructor(
+    userData: string,
+    private readonly appVersion: string,
+    private readonly credentials: CredentialStorage,
+  ) {
     mkdirSync(userData, { recursive: true });
     this.databasePath = join(userData, 'workspace.sqlite3');
     this.database = new DatabaseSync(this.databasePath);
+    this.database.function('mail_matches', { deterministic: true }, (value, query) => {
+      const text = (value as string).toLowerCase();
+      return Number((query as string).split(/\s+/u).every((term) => text.includes(term)));
+    });
     this.database.exec(`
       PRAGMA foreign_keys = ON;
+      PRAGMA secure_delete = ON;
 
       CREATE TABLE IF NOT EXISTS preferences (
         key TEXT PRIMARY KEY,
@@ -101,6 +146,13 @@ export class Workspace {
       ) STRICT;
 
       CREATE INDEX IF NOT EXISTS mail_headers_by_date ON mail_headers (folder_id, received_at DESC);
+      CREATE INDEX IF NOT EXISTS mail_headers_by_account_date
+      ON mail_headers (account_id, folder_id, received_at DESC, id DESC);
+
+      CREATE TABLE IF NOT EXISTS inbox_cursors (
+        account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        cursor TEXT NOT NULL
+      ) STRICT;
 
       CREATE TEMP TABLE pending_headers (
         account_id TEXT NOT NULL,
@@ -111,8 +163,24 @@ export class Workspace {
         PRIMARY KEY (account_id, folder_id, id)
       ) STRICT, WITHOUT ROWID;
 
+      CREATE TEMP TABLE pending_inbox_flags (
+        account_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        unread INTEGER,
+        PRIMARY KEY (account_id, id)
+      ) STRICT, WITHOUT ROWID;
+
       DELETE FROM preferences WHERE key = 'previewEnabled';
     `);
+    this.transaction(() => {
+      this.database.exec(`
+        DELETE FROM credentials WHERE account_id IN ('system:dot-connection', 'system:dot-remote')
+          OR account_id GLOB 'system:dot-grant:*';
+        DELETE FROM preferences WHERE key IN ('system:dot-connection', 'system:dot-remote')
+          OR key GLOB 'system:dot-grant:*';
+      `);
+    });
+    this.database.exec('PRAGMA wal_checkpoint(TRUNCATE)');
 
     if (!this.database.prepare("SELECT 1 FROM pragma_table_info('accounts') WHERE name = 'group_name'").get()) {
       this.database.exec('ALTER TABLE accounts ADD COLUMN group_name TEXT');
@@ -134,11 +202,11 @@ export class Workspace {
   }
 
   async getState(): Promise<WorkspaceState> {
-    const credentialsAvailable = await this.credentialsAvailable();
+    const credentialsAvailable = await this.credentials.available();
     const configured = this.database.prepare('SELECT 1 FROM credentials WHERE account_id = ?');
     const widths = this.database.prepare('SELECT sidebar_width, list_width FROM pane_widths WHERE id = 1').get();
     return {
-      appVersion: app.getVersion(),
+      appVersion: this.appVersion,
       theme: this.getTheme(),
       readingMode: this.getPreference('plainTextReading') ? 'text' : 'html',
       accountGrouping: this.getPreference('customAccountGrouping') ? 'custom' : 'provider',
@@ -301,7 +369,96 @@ export class Workspace {
     }
   }
 
+  async refreshInbox(
+    id: string,
+    sync: (state: InboxSyncState, onBatch: (changes: InboxChanges) => void) => Promise<InboxSyncResult>,
+  ): Promise<void> {
+    const saved = this.database.prepare('SELECT cursor FROM inbox_cursors WHERE account_id = ?').get(id);
+    const folder = this.getFolders(id).find(({ id }) => id === inboxFolderId) ?? inboxFolder;
+    const state: InboxSyncState = {
+      cursor: saved ? JSON.parse(saved.cursor as string) as InboxCursor : undefined,
+      fullySynced: folder.fullySynced === true,
+      recentIds: () => this.database.prepare(`
+        SELECT id FROM mail_headers WHERE account_id = ? AND folder_id = ?
+        ORDER BY received_at DESC, id DESC LIMIT ?
+      `).all(id, inboxFolderId, inboxSeedLimit).map(row => row.id as string),
+      contains: (messageId) => this.database.prepare(`
+        SELECT 1 FROM mail_headers WHERE account_id = ? AND folder_id = ? AND id = ?
+      `).get(id, inboxFolderId, messageId) !== undefined,
+    };
+    const insert = this.database.prepare(`
+      INSERT INTO pending_headers (account_id, folder_id, id, received_at, header) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (account_id, folder_id, id) DO UPDATE SET received_at = excluded.received_at, header = excluded.header
+    `);
+    const removeStagedHeader = this.database.prepare('DELETE FROM pending_headers WHERE account_id = ? AND folder_id = ? AND id = ?');
+    const clearFlag = this.database.prepare('DELETE FROM pending_inbox_flags WHERE account_id = ? AND id = ?');
+    const stageFlag = this.database.prepare(`
+      INSERT INTO pending_inbox_flags (account_id, id, unread) VALUES (?, ?, ?)
+      ON CONFLICT (account_id, id) DO UPDATE SET unread = excluded.unread
+    `);
+    let retained: string | undefined;
+    try {
+      const result = await sync(state, ({ headers, removed, flags, retain }) => this.transaction(() => {
+        if (retain) retained = JSON.stringify(retain);
+        for (const messageId of removed ?? []) {
+          removeStagedHeader.run(id, inboxFolderId, messageId);
+          stageFlag.run(id, messageId, null);
+        }
+        for (const { id: messageId, unread } of flags ?? []) stageFlag.run(id, messageId, Number(unread));
+        for (const header of headers ?? []) {
+          insert.run(id, inboxFolderId, header.id, header.receivedAt, JSON.stringify(header));
+          clearFlag.run(id, header.id);
+        }
+      }));
+      this.transaction(() => {
+        if (result.replace) {
+          this.database.prepare('DELETE FROM mail_headers WHERE account_id = ? AND folder_id = ?').run(id, inboxFolderId);
+        }
+        this.database.prepare(`
+          DELETE FROM mail_headers WHERE account_id = ? AND folder_id = ?
+            AND id IN (SELECT id FROM pending_inbox_flags WHERE account_id = ? AND unread IS NULL)
+        `).run(id, inboxFolderId, id);
+        this.database.prepare(`
+          INSERT INTO mail_headers (account_id, folder_id, id, received_at, header)
+          SELECT account_id, folder_id, id, received_at, header FROM pending_headers
+          WHERE account_id = ? AND folder_id = ?
+          ON CONFLICT (account_id, folder_id, id) DO UPDATE SET received_at = excluded.received_at, header = excluded.header
+        `).run(id, inboxFolderId);
+        if (retained !== undefined) {
+          this.database.prepare(`
+            DELETE FROM mail_headers WHERE account_id = ? AND folder_id = ?
+              AND id NOT IN (SELECT value FROM json_each(?))
+          `).run(id, inboxFolderId, retained);
+        }
+        this.database.prepare(`
+          UPDATE mail_headers AS h
+          SET header = json_set(h.header, '$.unread', json(CASE WHEN f.unread THEN 'true' ELSE 'false' END))
+          FROM pending_inbox_flags f
+          WHERE h.account_id = ? AND h.folder_id = ? AND f.account_id = h.account_id AND f.id = h.id
+            AND json_extract(h.header, '$.unread') <> f.unread
+        `).run(id, inboxFolderId);
+        const descriptor = { ...folder, fullySynced: result.fullySynced, lastSyncAt: undefined, syncError: undefined };
+        this.database.prepare(`
+          INSERT INTO mail_folders (account_id, id, descriptor, last_sync_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT (account_id, id) DO UPDATE SET descriptor = excluded.descriptor, last_sync_at = excluded.last_sync_at
+        `).run(id, inboxFolderId, JSON.stringify(descriptor), new Date().toISOString());
+        this.database.prepare(`
+          INSERT INTO inbox_cursors (account_id, cursor) VALUES (?, ?)
+          ON CONFLICT (account_id) DO UPDATE SET cursor = excluded.cursor
+        `).run(id, JSON.stringify(result.cursor));
+      });
+    } finally {
+      this.database.prepare('DELETE FROM pending_headers WHERE account_id = ? AND folder_id = ?').run(id, inboxFolderId);
+      this.database.prepare('DELETE FROM pending_inbox_flags WHERE account_id = ?').run(id);
+    }
+  }
+
   recordFolderFailure(id: string, folderId: string, error: string): void {
+    if (folderId === inboxFolderId) {
+      this.database.prepare(`
+        INSERT OR IGNORE INTO mail_folders (account_id, id, descriptor) VALUES (?, ?, ?)
+      `).run(id, folderId, JSON.stringify(inboxFolder));
+    }
     this.database.prepare(`
       UPDATE mail_folders SET descriptor = json_set(descriptor, '$.syncError', ?)
       WHERE account_id = ? AND id = ?
@@ -362,14 +519,24 @@ export class Workspace {
     };
   }
 
-  getMessages(id: string | null, folderId = inboxFolderId): MailSummary[] {
-    const rows = id === null
-      ? this.database.prepare('SELECT account_id, header FROM mail_headers WHERE folder_id = ? ORDER BY received_at DESC, id DESC').all(folderId)
-      : this.database.prepare('SELECT account_id, header FROM mail_headers WHERE account_id = ? AND folder_id = ? ORDER BY received_at DESC, id DESC').all(id, folderId);
-    return rows.map(({ account_id, header }) => ({
+  getMessages(id: string | null, folderId = inboxFolderId, offset = 0, filters?: MailSearchFilters): MailPage {
+    const { where, params } = messageSelection(id, folderId, filters);
+    const count = this.database.prepare(`SELECT COUNT(*) AS total FROM mail_headers WHERE ${where}`).get(...params)!;
+    const rows = this.database.prepare(`
+      SELECT account_id, header FROM mail_headers WHERE ${where}
+      ORDER BY received_at DESC, id DESC, account_id LIMIT ? OFFSET ?
+    `).all(...params, messagePageSize, offset);
+    const messages = rows.map(({ account_id, header }) => ({
       ...JSON.parse(header as string) as MessageHeader,
       accountId: account_id as string,
     }));
+    return { messages, total: count.total as number };
+  }
+
+  getInboxMessageRefs(id: string | null, filters?: MailSearchFilters): InboxMessageRef[] {
+    const { where, params } = messageSelection(id, inboxFolderId, filters);
+    return this.database.prepare(`SELECT account_id, id FROM mail_headers WHERE ${where}`).all(...params)
+      .map(row => ({ accountId: row.account_id as string, id: row.id as string }));
   }
 
   getInboxUnread(): Record<string, number | null> {
@@ -423,14 +590,14 @@ export class Workspace {
 
     await this.requireEncryption();
     const ciphertext = Buffer.from(row.ciphertext as Uint8Array);
-    const { result, shouldReEncrypt } = await safeStorage.decryptStringAsync(ciphertext);
-    if (shouldReEncrypt) {
-      const updatedCiphertext = await safeStorage.encryptStringAsync(result);
+    const { value, migrate } = await this.credentials.decrypt(ciphertext);
+    if (migrate) {
+      const updatedCiphertext = await this.credentials.encrypt(value);
       this.database.prepare(`
         UPDATE credentials SET ciphertext = ? WHERE account_id = ? AND ciphertext = ?
       `).run(updatedCiphertext, accountId, ciphertext);
     }
-    return result;
+    return value;
   }
 
   removeCredential(accountId: string): void {
@@ -472,15 +639,11 @@ export class Workspace {
 
   private async encrypt(value: string): Promise<Buffer> {
     await this.requireEncryption();
-    return safeStorage.encryptStringAsync(value);
-  }
-
-  private async credentialsAvailable(): Promise<boolean> {
-    return process.platform === 'win32' && await safeStorage.isAsyncEncryptionAvailable();
+    return this.credentials.encrypt(value);
   }
 
   private async requireEncryption(): Promise<void> {
-    if (!await this.credentialsAvailable()) {
+    if (!await this.credentials.available()) {
       throw new Error('Windows credential encryption is unavailable.');
     }
   }

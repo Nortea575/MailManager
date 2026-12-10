@@ -5,15 +5,13 @@ import type {
   MessageStructureObject, SearchObject,
 } from 'imapflow';
 import { encodePath, hasCapability } from 'imapflow/lib/tools';
-import { simpleParser } from 'mailparser';
-import { createTransport } from 'nodemailer';
 import type { NodemailerError, SMTPTransportOptions } from 'nodemailer';
 import { attachmentLimit, inboxFolder, inboxFolderId, searchLimit } from '../../shared/mail';
 import type {
   MailAddress, MailConnection, MailFolder, MailSearchFilters, MessageHeader, ProviderId,
 } from '../../shared/mail';
-import { MailError } from '../adapter';
-import type { AdapterSearchResult, ImapCredential, InboxReadOutcome, MailAdapter } from '../adapter';
+import { inboxSeedLimit, MailError } from '../adapter';
+import type { AdapterSearchResult, ImapCredential, InboxCursor, InboxReadOutcome, MailAdapter } from '../adapter';
 import { readMimeBody, selectMimeParts, type MimePart } from '../mime-parts';
 
 const imapDay = 86_400_000;
@@ -83,6 +81,10 @@ function addresses(values: MessageAddressObject[] = []): MailAddress[] {
 
 function isSeen(flags: Set<string>): boolean {
   return Array.from(flags).some(flag => flag.toLowerCase() === '\\seen');
+}
+
+function isDeleted(flags: Set<string>): boolean {
+  return Array.from(flags).some(flag => flag.toLowerCase() === '\\deleted');
 }
 
 function mimePart(node: MessageStructureObject): MimePart<string> {
@@ -335,6 +337,7 @@ export function createImapAdapter(
   }
 
   async function smtpTransport() {
+    const { createTransport } = require('nodemailer') as typeof import('nodemailer');
     const credential = await getCredential();
     const { smtp, smtpUsername, username } = connection;
     const user = smtpUsername ?? username;
@@ -396,11 +399,105 @@ export function createImapAdapter(
           const byUid = new Map(messages.map(message => [message.uid, message]));
           const headers = requestedUids.flatMap(uid => {
             const message = byUid.get(uid);
-            if (!message || [...(message.flags ?? [])].some(flag => flag.toLowerCase() === '\\deleted')) return [];
+            if (!message || isDeleted(message.flags ?? new Set())) return [];
             return [summarizeMessage(message, folder, mailbox.uidValidity, receivedTime(message.internalDate))];
           });
           if (headers.length) onBatch(headers);
         }
+      });
+    },
+
+    syncInbox(state, onBatch) {
+      return withImap(async client => {
+        const mailbox = await openFolder(client, inboxFolderId);
+        const { uidValidity, uidNext, exists, highestModseq } = mailbox;
+        if (!uidNext || !Number.isSafeInteger(uidNext)) {
+          throw new MailError('network', 'IMAP 服务器未返回有效的收件箱 UIDNEXT。');
+        }
+        const cursor: InboxCursor = {
+          kind: 'imap', uidValidity: String(uidValidity), uidNext, exists, modSeq: highestModseq?.toString(),
+        };
+        const old = state.cursor?.kind === 'imap' ? state.cursor : undefined;
+        const key = (uid: number) => cursor.uidValidity + ':' + uid;
+        const headersFor = async (uids: number[]) => {
+          for (let offset = 0; offset < uids.length; offset += 100) {
+            const messages = await client.fetchAll(uids.slice(offset, offset + 100), { ...summaryFields, internalDate: true }, { uid: true });
+            onBatch({ headers: messages.flatMap((message) => isDeleted(message.flags ?? new Set()) ? [] : [
+              summarizeMessage(message, inboxFolder, uidValidity, receivedTime(message.internalDate)),
+            ]) });
+          }
+        };
+        if (!old || old.uidValidity !== cursor.uidValidity) {
+          const uids = exists ? await client.search({ deleted: false }, { uid: true, strict: true }) : [];
+          if (!uids) throw new MailError('network', 'IMAP 服务器拒绝了收件箱索引。');
+          const present = uids.filter(uid => uid < uidNext);
+          const fullySynced = state.fullySynced || present.length <= inboxSeedLimit;
+          await headersFor(fullySynced ? present : present.slice(-inboxSeedLimit));
+          return { cursor, replace: true, fullySynced };
+        }
+        if (uidNext < old.uidNext) {
+          throw new MailError('network', 'IMAP 服务器返回了倒退的收件箱 UIDNEXT。');
+        }
+
+        let added = 0;
+        if (uidNext > old.uidNext && exists) {
+          let headers: MessageHeader[] = [];
+          const messages = client.fetch(`${old.uidNext}:${uidNext - 1}`, { ...summaryFields, internalDate: true }, { uid: true });
+          for await (const message of messages) {
+            added++;
+            if (!isDeleted(message.flags ?? new Set())) {
+              headers.push(summarizeMessage(message, inboxFolder, uidValidity, receivedTime(message.internalDate)));
+            }
+            if (headers.length === 100) {
+              onBatch({ headers });
+              headers = [];
+            }
+          }
+          if (headers.length) onBatch({ headers });
+        }
+
+        if (exists !== old.exists + added) {
+          const uids = exists ? await client.search({ deleted: false }, { uid: true, strict: true }) : [];
+          if (!uids) throw new MailError('network', 'IMAP 服务器拒绝了收件箱变更查询。');
+          onBatch({ retain: uids.map(key) });
+        }
+
+        if (cursor.modSeq && old.modSeq) {
+          if (exists && old.uidNext > 1 && cursor.modSeq !== old.modSeq) {
+            let flags: { id: string; unread: boolean }[] = [];
+            let removed: string[] = [];
+            const restored: number[] = [];
+            const changed = client.fetch(`1:${old.uidNext - 1}`, { flags: true }, { uid: true, changedSince: BigInt(old.modSeq) });
+            for await (const message of changed) {
+              if (!message.flags) throw new MailError('network', 'IMAP 服务器未返回邮件标记。');
+              const id = key(message.uid);
+              if (isDeleted(message.flags)) removed.push(id);
+              else if (state.contains(id)) flags.push({ id, unread: !isSeen(message.flags) });
+              else if (state.fullySynced) restored.push(message.uid);
+              if (flags.length + removed.length === 100) {
+                onBatch({ flags, removed });
+                flags = [];
+                removed = [];
+              }
+            }
+            onBatch({ flags, removed });
+            await headersFor(restored);
+          }
+        } else if (exists) {
+          const recent = state.recentIds().map(id => checkedUid(id, mailbox));
+          if (recent.length) {
+            const flags: { id: string; unread: boolean }[] = [];
+            const missing = new Set(recent);
+            for await (const message of client.fetch(recent, { flags: true }, { uid: true })) {
+              if (!message.flags) throw new MailError('network', 'IMAP 服务器未返回邮件标记。');
+              if (isDeleted(message.flags)) continue;
+              missing.delete(message.uid);
+              flags.push({ id: key(message.uid), unread: !isSeen(message.flags) });
+            }
+            onBatch({ flags, removed: [...missing].map(key) });
+          }
+        }
+        return { cursor, replace: false, fullySynced: state.fullySynced };
       });
     },
 
@@ -470,6 +567,7 @@ export function createImapAdapter(
           }, formatHtml,
         );
         const envelope = message.envelope;
+        const { simpleParser } = require('mailparser') as typeof import('mailparser');
         const headers = message.headers ? await simpleParser(message.headers) : undefined;
         const rawReferences = headers?.references || envelope.inReplyTo;
         const references = (Array.isArray(rawReferences) ? rawReferences : rawReferences?.split(/\s+/u) ?? [])

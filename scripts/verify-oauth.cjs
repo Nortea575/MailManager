@@ -10,7 +10,6 @@ const { simpleParser } = require('mailparser');
 
 const originalLoad = Module._load;
 const originalFetch = globalThis.fetch;
-const shell = {};
 let microsoftNetwork;
 class OfflinePublicClient extends msal.PublicClientApplication {
   constructor(config) {
@@ -18,14 +17,8 @@ class OfflinePublicClient extends msal.PublicClientApplication {
   }
 }
 
-Module._load = function (request, ...arguments_) {
-  if (request === 'electron') return { shell };
-  if (request === '@azure/msal-node') return { ...msal, PublicClientApplication: OfflinePublicClient };
-  return originalLoad.call(this, request, ...arguments_);
-};
 const { authorize, acquireAccess } = require('../dist/desktop/main/adapters/oauth.js');
 const { createGmailAdapter } = require('../dist/desktop/main/adapters/gmail.js');
-Module._load = originalLoad;
 
 const gmailScope = 'https://www.googleapis.com/auth/gmail.modify';
 const oldGmailScopes = 'https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send';
@@ -39,7 +32,7 @@ test('Gmail desktop OAuth checks state and PKCE, rotates the stored refresh toke
   let denied = false;
   let grantedScopes = gmailScope;
   let refreshCalls = 0;
-  shell.openExternal = async (url) => {
+  const openExternal = async (url) => {
     browserUrl = new URL(url);
     assert.equal(browserUrl.origin, 'https://accounts.google.com');
     assert.equal(browserUrl.searchParams.get('scope'), gmailScope);
@@ -81,7 +74,7 @@ test('Gmail desktop OAuth checks state and PKCE, rotates the stored refresh toke
   };
   try {
     const config = { clientId: 'google-client', clientSecret: 'test-client-secret' };
-    const authorization = await authorize('gmail', config, 'alias@example.test');
+    const authorization = await authorize('gmail', config, openExternal, 'alias@example.test');
     assert.equal(authorization.email, 'RealAddress@example.test');
     assert.equal(authorization.identity, 'realaddress@example.test');
     assert.deepEqual(JSON.parse(authorization.state), { refreshToken: 'long-lived', scope: gmailScope });
@@ -94,7 +87,7 @@ test('Gmail desktop OAuth checks state and PKCE, rotates the stored refresh toke
     assert.equal(renewed.accessToken, 'renewed');
     assert.deepEqual(JSON.parse(renewed.state), { refreshToken: 'rotated', scope: gmailScope });
     grantedScopes = oldGmailScopes;
-    await assert.rejects(authorize('gmail', config, 'alias@example.test'), { name: 'MailError', code: 'auth' });
+    await assert.rejects(authorize('gmail', config, openExternal, 'alias@example.test'), { name: 'MailError', code: 'auth' });
     await assert.rejects(acquireAccess('gmail', config, authorization.state), { name: 'MailError', code: 'auth' });
     denied = true;
     await assert.rejects(acquireAccess('gmail', config, authorization.state), (error) => {
@@ -106,14 +99,19 @@ test('Gmail desktop OAuth checks state and PKCE, rotates the stored refresh toke
   }
 });
 
-test('Outlook exchanges MSAL consumer PKCE, persists separate identities, and refreshes only the selected cache account', async () => {
+test('Outlook exchanges MSAL consumer PKCE, persists separate identities, and refreshes only the selected cache account', async (t) => {
+  Module._load = function (request, ...arguments_) {
+    if (request === '@azure/msal-node') return { ...msal, PublicClientApplication: OfflinePublicClient };
+    return originalLoad.call(this, request, ...arguments_);
+  };
+  t.after(() => { Module._load = originalLoad; });
   const authority = 'https://login.microsoftonline.com/consumers/oauth2/v2.0';
   const tenant = '9188040d-6c67-4c5b-b112-36a304b66dad';
   const clientId = '00000000-0000-4000-a000-000000000001';
   const users = new Map();
   const refreshRequests = [];
   let cancel = false;
-  shell.openExternal = async (url) => {
+  const openExternal = async (url) => {
     const auth = new URL(url);
     assert.equal(`${auth.origin}${auth.pathname}`, `${authority}/authorize`);
     const query = auth.searchParams;
@@ -197,8 +195,8 @@ test('Outlook exchanges MSAL consumer PKCE, persists separate identities, and re
     },
   };
   const config = { clientId };
-  const first = await authorize('outlook', config, 'first@outlook.test');
-  const second = await authorize('outlook', config, 'second@outlook.test');
+  const first = await authorize('outlook', config, openExternal, 'first@outlook.test');
+  const second = await authorize('outlook', config, openExternal, 'second@outlook.test');
   assert.equal(first.email, 'first@outlook.test');
   assert.equal(second.email, 'second@outlook.test');
   assert.notEqual(first.identity, second.identity);
@@ -220,7 +218,7 @@ test('Outlook exchanges MSAL consumer PKCE, persists separate identities, and re
     name: 'MailError', code: 'auth',
   });
   cancel = true;
-  await assert.rejects(authorize('outlook', config, 'second@outlook.test'), (error) => {
+  await assert.rejects(authorize('outlook', config, openExternal, 'second@outlook.test'), (error) => {
     return error.name === 'MailError' && error.code === 'auth' && !error.message.includes('private Microsoft detail');
   });
 });

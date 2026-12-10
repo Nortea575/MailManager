@@ -18,6 +18,28 @@
   !else
     !insertmacro MailManagerWizardFunctions
 
+    Function MailManagerCheckWebView2
+      SetRegView 32
+      ReadRegStr $0 HKLM "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+      ${If} $0 == ""
+      ${OrIf} $0 == "0.0.0.0"
+        ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+      ${EndIf}
+      SetRegView lastused
+      ${If} $0 == ""
+      ${OrIf} $0 == "0.0.0.0"
+        InitPluginsDir
+        SetOutPath "$PLUGINSDIR"
+        File /oname=MicrosoftEdgeWebview2Setup.exe "${PROJECT_DIR}\out\installer-tools\MicrosoftEdgeWebview2Setup.exe"
+        ExecWait '"$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe" /silent /install' $0
+        ${If} $0 != 0
+          MessageBox MB_OK|MB_ICONEXCLAMATION "WebView2 安装失败。请连接网络后重试。$\r$\nWebView2 setup failed. Connect to the internet and try again." /SD IDOK
+          SetErrorLevel 3
+          Quit
+        ${EndIf}
+      ${EndIf}
+    FunctionEnd
+
     Function MailManagerShortcutPage
       ${If} ${isUpdated}
         Abort
@@ -238,9 +260,37 @@
       ${EndIf}
     ${EndIf}
   ${EndIf}
+  Call MailManagerCheckWebView2
 !macroend
 
 !macro customInstall
+  ; The protected-directory upgrade replaces files without invoking the old uninstaller.
+  ${If} ${FileExists} "$INSTDIR\resources\app.asar"
+    Delete "$INSTDIR\chrome_100_percent.pak"
+    Delete "$INSTDIR\chrome_200_percent.pak"
+    Delete "$INSTDIR\d3dcompiler_47.dll"
+    Delete "$INSTDIR\dxcompiler.dll"
+    Delete "$INSTDIR\dxil.dll"
+    Delete "$INSTDIR\ffmpeg.dll"
+    Delete "$INSTDIR\icudtl.dat"
+    Delete "$INSTDIR\libEGL.dll"
+    Delete "$INSTDIR\libGLESv2.dll"
+    Delete "$INSTDIR\LICENSE"
+    Delete "$INSTDIR\LICENSES.chromium.html"
+    Delete "$INSTDIR\resources.pak"
+    Delete "$INSTDIR\snapshot_blob.bin"
+    Delete "$INSTDIR\v8_context_snapshot.bin"
+    Delete "$INSTDIR\vk_swiftshader.dll"
+    Delete "$INSTDIR\vk_swiftshader_icd.json"
+    Delete "$INSTDIR\vulkan-1.dll"
+    Delete "$INSTDIR\locales\*.pak"
+    RMDir "$INSTDIR\locales"
+    Delete "$INSTDIR\resources\app-update.yml"
+    Delete "$INSTDIR\resources\dot-server.json"
+    Delete "$INSTDIR\resources\dot-server.tar.gz"
+    Delete "$INSTDIR\resources\elevate.exe"
+    Delete "$INSTDIR\resources\app.asar"
+  ${EndIf}
   ${If} $MailManagerDesktopShortcut == ${BST_CHECKED}
   ${AndIfNot} ${isNoDesktopShortcut}
     CreateShortCut "$newDesktopLink" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"

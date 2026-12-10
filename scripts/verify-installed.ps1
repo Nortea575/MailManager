@@ -29,8 +29,26 @@ try {
     throw 'Installer did not create the app in the isolated directory.'
   }
   Write-Output 'Installer deployed MailManager to a fresh directory.'
-  npm run verify:packaged -- $appExe
-  if ($LASTEXITCODE -ne 0) { throw 'Installed app verification failed.' }
+  $testProfile = Join-Path $installRoot 'profile'
+  $originalProfile = $env:MAILMANAGER_TEST_PROFILE
+  $env:MAILMANAGER_TEST_PROFILE = $testProfile
+  $appProcess = Start-Process -FilePath $appExe -WindowStyle Hidden -PassThru
+  try {
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while (!(Test-Path -LiteralPath (Join-Path $testProfile 'workspace.sqlite3'))) {
+      if ($appProcess.HasExited -or [DateTime]::UtcNow -ge $deadline) {
+        throw 'Installed WebView2 app did not open the isolated workspace.'
+      }
+      Start-Sleep -Milliseconds 100
+    }
+    Write-Output 'Installed WebView2 app started and created the workspace.'
+  } finally {
+    $env:MAILMANAGER_TEST_PROFILE = $originalProfile
+    if (!$appProcess.HasExited) {
+      Stop-Process -Id $appProcess.Id -ErrorAction Stop
+      $appProcess.WaitForExit(5000) | Out-Null
+    }
+  }
 } finally {
   if (Test-Path -LiteralPath $uninstaller -PathType Leaf) {
     $resolvedUninstaller = (Resolve-Path -LiteralPath $uninstaller).Path

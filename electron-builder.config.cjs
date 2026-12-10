@@ -1,4 +1,5 @@
 module.exports = {
+  "framework": "libui",
   "appId": "cn.mailmanager.desktop",
   "productName": "MailManager",
   "artifactName": "MailManager-${version}-Windows-${arch}-Setup.${ext}",

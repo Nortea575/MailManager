@@ -1,6 +1,8 @@
 /dist/
 /node_modules/
 /out/
+/src/windows/bin/
+/src/windows/obj/
 .env
 .env.*
 .npmrc

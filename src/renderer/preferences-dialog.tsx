@@ -1,8 +1,6 @@
 import { ArrowsClockwiseIcon, DownloadSimpleIcon, MoonIcon, SunIcon } from '@phosphor-icons/react';
 import { useEffect, useState } from 'react';
 import type { AppUpdateInfo, MailReadingMode, MailResult, MailTheme, WorkspaceState } from '../shared/mail';
-import { DotRemoteSettings } from './dot-remote';
-import { DotSettings } from './dot-settings';
 import { MailStorageSettings } from './mail-storage-settings';
 import { MailDialog, mailError, mailRequest } from './mail-ui';
 
@@ -14,7 +12,7 @@ export function PreferencesDialog({ theme, workspace, onThemeChange, onReadingMo
   onCloseToTrayChange: (enabled: boolean) => void;
   onClose: () => void;
 }) {
-  const [page, setPage] = useState<'settings' | 'storage' | 'dot' | 'remote'>('settings');
+  const [page, setPage] = useState<'settings' | 'storage'>('settings');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const [update, setUpdate] = useState<AppUpdateInfo>();
@@ -69,7 +67,7 @@ export function PreferencesDialog({ theme, workspace, onThemeChange, onReadingMo
     }
   }
 
-  const title = { settings: '设置', storage: '邮件占用空间', dot: 'Dot', remote: '远程安装与管理' }[page];
+  const title = page === 'settings' ? '设置' : '邮件占用空间';
 
   return (
     <MailDialog title={title} busy={pending} onClose={onClose}>
@@ -111,7 +109,7 @@ export function PreferencesDialog({ theme, workspace, onThemeChange, onReadingMo
         </>}
         {pending && <p className="form-hint" role="status">正在保存设置…</p>}
         {error && <p className="form-error" role="alert">{error}</p>}
-        <section className="preferences-section dot-row" aria-labelledby="preferences-storage-title">
+        <section className="preferences-section preferences-row" aria-labelledby="preferences-storage-title">
           <h3 className="preferences-label" id="preferences-storage-title">邮件占用空间</h3>
           <button type="button" className="quiet-button" onClick={() => setPage('storage')}>查看占用空间</button>
         </section>
@@ -160,14 +158,8 @@ export function PreferencesDialog({ theme, workspace, onThemeChange, onReadingMo
           )}
           {(updateError || update?.error) && <p className="form-error preferences-update-feedback" role="alert">{updateError || update?.error}</p>}
         </section>
-        <section className="preferences-section dot-row" aria-labelledby="preferences-dot-title">
-          <h3 className="preferences-label" id="preferences-dot-title">Dot</h3>
-          <button type="button" className="quiet-button" onClick={() => setPage('dot')}>配置 Dot</button>
-        </section>
       </div>}
       {page === 'storage' && <MailStorageSettings onBack={() => setPage('settings')} />}
-      {page === 'dot' && <DotSettings accounts={workspace?.accounts ?? []} onBack={() => setPage('settings')} onRemote={() => setPage('remote')} />}
-      {page === 'remote' && <DotRemoteSettings onBack={() => setPage('dot')} />}
     </MailDialog>
   );
 }

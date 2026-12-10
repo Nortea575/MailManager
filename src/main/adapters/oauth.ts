@@ -2,11 +2,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { InteractionRequiredAuthError, PublicClientApplication, ResponseMode } from '@azure/msal-node';
-import { shell } from 'electron';
 import type { OAuthProviderId } from '../../shared/mail';
 import { MailError, type OAuthAccess, type OAuthAuthorization, type OAuthClientConfiguration } from '../adapter';
-import { getGmailAddress } from './gmail';
 
 const gmailScope = 'https://www.googleapis.com/auth/gmail.modify';
 const outlookScopes = [
@@ -14,6 +11,7 @@ const outlookScopes = [
   'https://outlook.office.com/SMTP.Send',
 ];
 const authorizationTimeout = 5 * 60_000;
+const msal = () => require('@azure/msal-node') as typeof import('@azure/msal-node');
 
 interface GoogleTokenResponse {
   access_token?: string;
@@ -24,6 +22,7 @@ interface GoogleTokenResponse {
 
 async function receiveCode(
   provider: OAuthProviderId,
+  openExternal: (url: string) => Promise<void>,
   getUrl: (redirectUri: string, state: string, challenge: string) => string | Promise<string>,
 ) {
   const verifier = randomBytes(32).toString('base64url');
@@ -95,7 +94,7 @@ async function receiveCode(
       const { port } = server.address() as AddressInfo;
       const redirectUri = `http://${host}:${port}`;
       const url = await getUrl(redirectUri, state, challenge);
-      if (server.listening) await shell.openExternal(url);
+      if (server.listening) await openExternal(url);
       return redirectUri;
     };
     const [redirectUri, authorizationCode] = await Promise.all([open(), code]);
@@ -138,6 +137,7 @@ async function requestGoogleToken(config: OAuthClientConfiguration, fields: Reco
 }
 
 function outlookClient(config: OAuthClientConfiguration) {
+  const { PublicClientApplication } = msal();
   return new PublicClientApplication({
     auth: { clientId: config.clientId, authority: 'https://login.microsoftonline.com/consumers' },
   });
@@ -149,7 +149,7 @@ function outlookAuthorizationError(error: unknown) {
   if (code === 'invalid_client' || code === 'unauthorized_client' || code === 'invalid_scope') {
     return new MailError('config', 'Microsoft 拒绝了客户端配置，请检查应用注册、回调地址和权限。');
   }
-  if (error instanceof InteractionRequiredAuthError || code === 'invalid_grant' || code === 'access_denied') {
+  if (error instanceof msal().InteractionRequiredAuthError || code === 'invalid_grant' || code === 'access_denied') {
     return new MailError('auth', 'Microsoft 授权需要重新确认，请重新授权。');
   }
   return new MailError('network', '无法完成与 Microsoft 授权服务的连接，请稍后重试。');
@@ -168,10 +168,11 @@ function readOAuthState(state: string): { refreshToken?: string; scope?: string;
 export async function authorize(
   provider: OAuthProviderId,
   config: OAuthClientConfiguration,
+  openExternal: (url: string) => Promise<void>,
   loginHint?: string,
 ): Promise<OAuthAuthorization> {
   if (provider === 'gmail') {
-    const { redirectUri, authorizationCode, verifier } = await receiveCode(provider, (uri, state, challenge) => {
+    const { redirectUri, authorizationCode, verifier } = await receiveCode(provider, openExternal, (uri, state, challenge) => {
       const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
       url.search = new URLSearchParams({
         client_id: config.clientId, redirect_uri: uri, response_type: 'code', scope: gmailScope,
@@ -188,14 +189,16 @@ export async function authorize(
       grant_type: 'authorization_code', code: authorizationCode, redirect_uri: redirectUri, code_verifier: verifier,
     });
     if (!refreshToken) throw new MailError('auth', 'Google 未提供持续访问授权，请重新授权。');
+    const { getGmailAddress } = require('./gmail') as typeof import('./gmail');
     const email = await getGmailAddress(accessToken);
     return { email, identity: email.toLowerCase(), accessToken, state: JSON.stringify({ refreshToken, scope: gmailScope }) };
   }
 
   try {
+    const { ResponseMode } = msal();
     const client = outlookClient(config);
     const nonce = randomBytes(32).toString('base64url');
-    const { redirectUri, authorizationCode, verifier } = await receiveCode(provider, (uri, state, challenge) => {
+    const { redirectUri, authorizationCode, verifier } = await receiveCode(provider, openExternal, (uri, state, challenge) => {
       return client.getAuthCodeUrl({
         scopes: outlookScopes, redirectUri: uri, loginHint, state, nonce,
         prompt: loginHint ? undefined : 'select_account',

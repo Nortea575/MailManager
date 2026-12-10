@@ -1,5 +1,3 @@
-import type { DotRemoteAction, DotRemoteState, DotRemoteTarget, DotSettingsState } from './dot';
-
 export type ProviderId = 'qq' | 'netease' | 'xjtu' | 'outlook' | 'gmail' | 'custom';
 export type OAuthProviderId = 'outlook' | 'gmail';
 export type MailErrorCode = 'auth' | 'network' | 'config' | 'invalid' | 'missing' | 'send' | 'storage';
@@ -62,6 +60,11 @@ export interface SearchCoverage {
 export interface MailSearchResult {
   messages: MailSummary[];
   coverage: SearchCoverage[];
+}
+
+export interface MailPage {
+  messages: MailSummary[];
+  total: number;
 }
 
 export interface MailServer {
@@ -213,14 +216,6 @@ export interface WorkspaceState {
 }
 
 export interface MailBridge {
-  getDotSettings(): Promise<MailResult<DotSettingsState>>;
-  connectDot(origin: string, token: string): Promise<MailResult<DotSettingsState>>;
-  shareDotAccount(id: string): Promise<MailResult<'shared' | 'authorizing'>>;
-  revokeDotAccount(id: string): Promise<MailResult<null>>;
-  getDotRemote(): Promise<MailResult<DotRemoteState>>;
-  chooseDotIdentity(): Promise<MailResult<string | null>>;
-  verifyDotRemote(target: DotRemoteTarget): Promise<MailResult<DotRemoteState>>;
-  manageDotRemote(action: DotRemoteAction): Promise<MailResult<DotRemoteState>>;
   getWorkspace(): Promise<WorkspaceState>;
   setTheme(theme: MailTheme): Promise<MailResult<null>>;
   setReadingMode(mode: MailReadingMode): Promise<MailResult<null>>;
@@ -238,7 +233,9 @@ export interface MailBridge {
   reauthorizeAccount(accountId: string, password?: string, smtpPassword?: string): Promise<MailResult<MailAccount>>;
   removeAccount(accountId: string): Promise<MailResult<null>>;
   setOAuthClient(input: OAuthClientInput): Promise<MailResult<null>>;
-  getMessages(accountId: string | null, folderId?: string): Promise<MailResult<MailSummary[]>>;
+  getMessages(accountId: string | null, folderId?: string, offset?: number, filters?: MailSearchFilters): Promise<MailResult<MailPage>>;
+  getInboxMessageRefs(accountId: string | null, filters?: MailSearchFilters): Promise<MailResult<InboxMessageRef[]>>;
+  onInboxSync(listener: (accountId: string) => void): () => void;
   getInboxUnread(): Promise<MailResult<Record<string, number | null>>>;
   syncAccount(accountId: string, folderId?: string): Promise<MailResult<MailAccount>>;
   getMailStorage(): Promise<MailResult<MailStorageStats>>;
