@@ -382,6 +382,9 @@ export class Workspace {
         SELECT id FROM mail_headers WHERE account_id = ? AND folder_id = ?
         ORDER BY received_at DESC, id DESC LIMIT ?
       `).all(id, inboxFolderId, inboxSeedLimit).map(row => row.id as string),
+      indexedIds: () => new Set(this.database.prepare(`
+        SELECT id FROM mail_headers WHERE account_id = ? AND folder_id = ?
+      `).all(id, inboxFolderId).map(row => row.id as string)),
       contains: (messageId) => this.database.prepare(`
         SELECT 1 FROM mail_headers WHERE account_id = ? AND folder_id = ? AND id = ?
       `).get(id, inboxFolderId, messageId) !== undefined,

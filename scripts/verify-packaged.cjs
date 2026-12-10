@@ -154,7 +154,7 @@ async function verify() {
   const accountFixtures = [];
   try {
     const first = await startMailFixture({ username: 'first@example.test', subject: '第一账号收件测试',
-      styledReading: true, olderMessages: 305, olderUnreadMessages: 205 });
+      omitUidNext: true, styledReading: true, olderMessages: 305, olderUnreadMessages: 205 });
     accountFixtures.push(first);
     const second = await startMailFixture({ username: 'second@example.test', subject: '第二账号收件测试', smtpSecurity: 'tls', quota: [256, 1024] });
     accountFixtures.push(second);
@@ -431,14 +431,14 @@ async function verify() {
 
       assert.equal(windowSignal(nativeHandle, 0x0112, 0xF060), true);
       await until(() => !windowSignal(nativeHandle), 'The window was not in the tray before the sync check.');
-      const inbox = second.folders.get('INBOX');
+      const inbox = first.folders.get('INBOX');
       const backgroundSubject = '托盘自动收件验收';
       inbox.messages.push({ ...inbox.messages[0], uid: inbox.nextUid++, date: new Date(), subject: backgroundSubject, flags: '' });
       assert.equal(windowSignal(nativeHandle, 0x0218, 0x0012), true);
       await page.waitForFunction(async ({ id, subject }) => {
         const result = await window.mailManager.getMessages(id, 'INBOX', 0, { subject, read: 'unread' });
         return result.ok && result.value.messages[0]?.subject === subject;
-      }, { id: secondId, subject: backgroundSubject });
+      }, { id: firstId, subject: backgroundSubject });
       const reopen = spawn(executablePath, [], { env: app.env, windowsHide: true, stdio: 'ignore' });
       assert.equal((await once(reopen, 'exit'))[0], 0);
       await button(list, backgroundSubject).waitFor();

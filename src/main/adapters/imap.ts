@@ -410,15 +410,23 @@ export function createImapAdapter(
     syncInbox(state, onBatch) {
       return withImap(async client => {
         const mailbox = await openFolder(client, inboxFolderId);
-        const { uidValidity, uidNext, exists, highestModseq } = mailbox;
-        if (!uidNext || !Number.isSafeInteger(uidNext)) {
-          throw new MailError('network', 'IMAP 服务器未返回有效的收件箱 UIDNEXT。');
-        }
+        const { uidValidity, uidNext: reportedUidNext, exists, highestModseq } = mailbox;
+        const uidNext = typeof reportedUidNext === 'number' && Number.isInteger(reportedUidNext)
+          && reportedUidNext > 0 && reportedUidNext <= 0xffff_ffff
+          ? reportedUidNext : undefined;
         const cursor: InboxCursor = {
           kind: 'imap', uidValidity: String(uidValidity), uidNext, exists, modSeq: highestModseq?.toString(),
         };
-        const old = state.cursor?.kind === 'imap' ? state.cursor : undefined;
+        const old = state.cursor?.kind === 'imap' && state.cursor.uidValidity === cursor.uidValidity ? state.cursor : undefined;
+        const oldUidNext = old?.uidNext;
+        const oldUpperUid = oldUidNext === undefined ? old?.lastUid ?? 0 : oldUidNext - 1;
+        const incremental = old && oldUidNext !== undefined && uidNext !== undefined;
         const key = (uid: number) => cursor.uidValidity + ':' + uid;
+        const presentUids = async () => {
+          const uids = exists ? await client.search({ deleted: false }, { uid: true, strict: true }) : [];
+          if (!uids) throw new MailError('network', 'IMAP 服务器拒绝了收件箱变更查询。');
+          return uids;
+        };
         const headersFor = async (uids: number[]) => {
           for (let offset = 0; offset < uids.length; offset += 100) {
             const messages = await client.fetchAll(uids.slice(offset, offset + 100), { ...summaryFields, internalDate: true }, { uid: true });
@@ -427,53 +435,66 @@ export function createImapAdapter(
             ]) });
           }
         };
-        if (!old || old.uidValidity !== cursor.uidValidity) {
-          const uids = exists ? await client.search({ deleted: false }, { uid: true, strict: true }) : [];
-          if (!uids) throw new MailError('network', 'IMAP 服务器拒绝了收件箱索引。');
-          const present = uids.filter(uid => uid < uidNext);
-          const fullySynced = state.fullySynced || present.length <= inboxSeedLimit;
-          await headersFor(fullySynced ? present : present.slice(-inboxSeedLimit));
-          return { cursor, replace: true, fullySynced };
-        }
-        if (uidNext < old.uidNext) {
-          throw new MailError('network', 'IMAP 服务器返回了倒退的收件箱 UIDNEXT。');
-        }
-
-        let added = 0;
-        if (uidNext > old.uidNext && exists) {
-          let headers: MessageHeader[] = [];
-          const messages = client.fetch(`${old.uidNext}:${uidNext - 1}`, { ...summaryFields, internalDate: true }, { uid: true });
-          for await (const message of messages) {
-            added++;
-            if (!isDeleted(message.flags ?? new Set())) {
-              headers.push(summarizeMessage(message, inboxFolder, uidValidity, receivedTime(message.internalDate)));
-            }
-            if (headers.length === 100) {
-              onBatch({ headers });
-              headers = [];
+        let fullySynced = state.fullySynced;
+        if (!incremental) {
+          const present = await presentUids();
+          const lastUid = Math.max(oldUpperUid, present.at(-1) ?? 0);
+          if (uidNext === undefined || uidNext <= lastUid) {
+            cursor.uidNext = undefined;
+            // Keep the last known UID bound across deletions so partial indexes still pick up every new message.
+            cursor.lastUid = lastUid || undefined;
+          }
+          fullySynced ||= present.length <= inboxSeedLimit;
+          if (!old) {
+            await headersFor(fullySynced ? present : present.slice(-inboxSeedLimit));
+            return { cursor, replace: true, fullySynced };
+          }
+          const indexed = state.indexedIds();
+          const missing: number[] = [];
+          for (const [index, uid] of present.entries()) {
+            if (!indexed.delete(key(uid)) && (fullySynced || uid > oldUpperUid || index >= present.length - inboxSeedLimit)) {
+              missing.push(uid);
             }
           }
-          if (headers.length) onBatch({ headers });
-        }
+          await headersFor(missing);
+          if (indexed.size) onBatch({ retain: present.map(key) });
+        } else {
+          if (uidNext < oldUidNext) {
+            throw new MailError('network', 'IMAP 服务器返回了倒退的收件箱 UIDNEXT。');
+          }
 
-        if (exists !== old.exists + added) {
-          const uids = exists ? await client.search({ deleted: false }, { uid: true, strict: true }) : [];
-          if (!uids) throw new MailError('network', 'IMAP 服务器拒绝了收件箱变更查询。');
-          onBatch({ retain: uids.map(key) });
+          let added = 0;
+          if (uidNext > oldUidNext && exists) {
+            let headers: MessageHeader[] = [];
+            const messages = client.fetch(`${oldUidNext}:${uidNext - 1}`, { ...summaryFields, internalDate: true }, { uid: true });
+            for await (const message of messages) {
+              added++;
+              if (!isDeleted(message.flags ?? new Set())) {
+                headers.push(summarizeMessage(message, inboxFolder, uidValidity, receivedTime(message.internalDate)));
+              }
+              if (headers.length === 100) {
+                onBatch({ headers });
+                headers = [];
+              }
+            }
+            if (headers.length) onBatch({ headers });
+          }
+
+          if (exists !== old.exists + added) onBatch({ retain: (await presentUids()).map(key) });
         }
 
         if (cursor.modSeq && old.modSeq) {
-          if (exists && old.uidNext > 1 && cursor.modSeq !== old.modSeq) {
+          if (exists && oldUpperUid > 0 && cursor.modSeq !== old.modSeq) {
             let flags: { id: string; unread: boolean }[] = [];
             let removed: string[] = [];
             const restored: number[] = [];
-            const changed = client.fetch(`1:${old.uidNext - 1}`, { flags: true }, { uid: true, changedSince: BigInt(old.modSeq) });
+            const changed = client.fetch(`1:${oldUpperUid}`, { flags: true }, { uid: true, changedSince: BigInt(old.modSeq) });
             for await (const message of changed) {
               if (!message.flags) throw new MailError('network', 'IMAP 服务器未返回邮件标记。');
               const id = key(message.uid);
               if (isDeleted(message.flags)) removed.push(id);
               else if (state.contains(id)) flags.push({ id, unread: !isSeen(message.flags) });
-              else if (state.fullySynced) restored.push(message.uid);
+              else if (incremental && fullySynced) restored.push(message.uid);
               if (flags.length + removed.length === 100) {
                 onBatch({ flags, removed });
                 flags = [];
@@ -497,7 +518,7 @@ export function createImapAdapter(
             onBatch({ flags, removed: [...missing].map(key) });
           }
         }
-        return { cursor, replace: false, fullySynced: state.fullySynced };
+        return { cursor, replace: false, fullySynced };
       });
     },
 

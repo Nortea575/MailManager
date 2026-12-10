@@ -140,14 +140,14 @@ async function verify() {
     assert.deepEqual(client.getMessages('gmail').messages.map(({ id }) => id), ['old']);
 
     const searchCount = fixture.searches.length;
-    const firstCommand = fixture.commands.length;
+    const headerFetches = fixture.headerFetches.length;
     calls.length = 0;
     fixture.messages[0].flags = '\\Seen';
     await service.check();
     assert.equal(fixture.searches.length, searchCount);
     assert.deepEqual(calls, ['history']);
     assert.equal(workspace.getMessage('imap', 'INBOX', '73:9').unread, false);
-    assert.ok(fixture.commands.slice(firstCommand).every(command => !JSON.stringify(command).includes('BODYSTRUCTURE')));
+    assert.equal(fixture.headerFetches.length, headerFetches);
 
     const snapshot = client.getMessages('imap');
     const saved = workspace.getAccount('imap').lastSyncAt;
@@ -187,13 +187,103 @@ async function verify() {
     await client.syncInbox('imap');
     assert.equal(client.getMessages('imap').messages[0].id, `74:${next}`);
     assert.equal(workspace.getMessage('imap', 'INBOX', `73:${next}`), undefined);
+
+    inbox.omitUidNext = true;
     await workspace.insertAccount(account('new-account', 'custom', fixture.connection), JSON.stringify(fixture.credential));
     await client.syncInbox('new-account');
     assert.equal(client.getFolders('new-account')[0].fullySynced, false);
     assert.equal(client.getMessages('new-account').total, 200);
+    for (let index = 0; index < 201; index++) {
+      inbox.messages.push({ ...inbox.messages[0], uid: inbox.nextUid++, flags: '' });
+    }
+    const beforePartialDelta = fixture.headerFetches.length;
+    await client.syncInbox('new-account');
+    assert.equal(client.getMessages('new-account').total, 401);
+    assert.equal(fixture.headerFetches.length - beforePartialDelta, 201);
+    inbox.messages.splice(-201);
     await client.syncAccount('new-account', 'INBOX');
     assert.equal(client.getFolders('new-account')[0].fullySynced, true);
     assert.equal(client.getMessages('new-account').total, 206);
+
+    const compatibilityDb = new DatabaseSync(databasePath);
+    compatibilityDb.prepare('DELETE FROM inbox_cursors WHERE account_id = ?').run('imap');
+    compatibilityDb.close();
+    const legacyError = 'IMAP 服务器未返回有效的收件箱 UIDNEXT。';
+    workspace.recordFolderFailure('imap', 'INBOX', legacyError);
+    workspace.recordFailure('imap', 'offline', legacyError);
+    const oldIndex = client.getMessages('imap');
+    const oldSyncTime = workspace.getAccount('imap').lastSyncAt;
+    fixture.state.rejectSearch = true;
+    await assert.rejects(client.syncAccount('imap', 'INBOX'), { code: 'network' });
+    assert.deepEqual(client.getMessages('imap'), oldIndex);
+    assert.equal(workspace.getAccount('imap').lastSyncAt, oldSyncTime);
+    fixture.state.rejectSearch = false;
+    await client.syncAccount('imap', 'INBOX');
+    assert.deepEqual(client.getMessages('imap'), oldIndex);
+    assert.equal(client.getFolders('imap')[0].fullySynced, true);
+    assert.equal(client.getFolders('imap')[0].syncError, undefined);
+    assert.equal(workspace.getAccount('imap').status, 'ready');
+    assert.equal(workspace.getAccount('imap').syncError, null);
+
+    const beforeCompatibilityDelta = fixture.headerFetches.length;
+    inbox.messages.splice(inbox.messages.findIndex(({ uid }) => uid === next), 1);
+    await client.syncInbox('imap');
+    assert.equal(workspace.getMessage('imap', 'INBOX', `74:${next}`), undefined);
+    assert.equal(client.getMessages('imap').total, 205);
+    assert.equal(fixture.headerFetches.length, beforeCompatibilityDelta);
+
+    const newUid = inbox.nextUid++;
+    inbox.messages[0].flags = '\\Seen';
+    inbox.messages.push({ ...inbox.messages[0], uid: newUid, flags: '', date: new Date(), subject: '无 UIDNEXT 时收到的新邮件' });
+    await client.syncInbox('imap');
+    assert.deepEqual(fixture.headerFetches.slice(beforeCompatibilityDelta), [newUid]);
+    assert.equal(workspace.getMessage('imap', 'INBOX', `74:${inbox.messages[0].uid}`).unread, false);
+    assert.equal(workspace.getMessage('imap', 'INBOX', `74:${newUid}`).unread, true);
+
+    const beforeValidityChange = client.getMessages('imap');
+    inbox.uidValidity = 75;
+    fixture.state.rejectSearch = true;
+    await client.syncInbox('imap');
+    assert.deepEqual(client.getMessages('imap'), beforeValidityChange);
+    assert.equal(client.getFolders('imap')[0].fullySynced, true);
+    assert.equal(workspace.getAccount('imap').status, 'offline');
+    fixture.state.rejectSearch = false;
+    await client.syncInbox('imap');
+    assert.equal(workspace.getMessage('imap', 'INBOX', `74:${newUid}`), undefined);
+    assert.equal(workspace.getMessage('imap', 'INBOX', `75:${newUid}`).unread, true);
+    assert.equal(workspace.getAccount('imap').status, 'ready');
+
+    inbox.omitUidNext = false;
+    const advertisedUidNext = inbox.nextUid;
+    inbox.nextUid = newUid;
+    const beforeStaleUidNext = client.getMessages('imap');
+    await client.syncInbox('imap');
+    assert.deepEqual(client.getMessages('imap'), beforeStaleUidNext);
+    await client.syncAccount('imap', 'INBOX');
+    assert.deepEqual(client.getMessages('imap'), beforeStaleUidNext);
+    inbox.nextUid = advertisedUidNext;
+    inbox.omitUidNext = true;
+    const template = inbox.messages[0];
+    inbox.messages.length = 0;
+    await client.syncInbox('imap');
+    assert.equal(client.getMessages('imap').total, 0);
+    inbox.omitUidNext = false;
+    const afterEmpty = inbox.nextUid++;
+    inbox.messages.push({ ...template, uid: afterEmpty, flags: '' });
+    const realUidNext = inbox.nextUid;
+    inbox.nextUid = 0;
+    await client.syncInbox('imap');
+    assert.deepEqual(client.getMessages('imap').messages.map(({ id }) => id), [`75:${afterEmpty}`]);
+    inbox.nextUid = realUidNext;
+    const beforeUidNextReturns = fixture.headerFetches.length;
+    await client.syncInbox('imap');
+    assert.equal(fixture.headerFetches.length, beforeUidNextReturns);
+    const beforeFastPath = fixture.searches.length;
+    await client.syncInbox('imap');
+    assert.equal(fixture.searches.length, beforeFastPath);
+    assert.equal(fixture.headerFetches.length, beforeUidNextReturns);
+    assert.ok(!fixture.commands.includes('SELECT'));
+    assert.equal(fixture.operations.length, 0);
     assert.equal(fixture.downloadedParts.length, 0);
 
     const count = 405;

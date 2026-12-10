@@ -38,7 +38,7 @@ export interface InboxReadOutcome {
 export const inboxSeedLimit = 200;
 
 export type InboxCursor =
-  | { kind: 'imap'; uidValidity: string; uidNext: number; exists: number; modSeq?: string }
+  | { kind: 'imap'; uidValidity: string; uidNext?: number; lastUid?: number; exists: number; modSeq?: string }
   | { kind: 'gmail'; historyId: string };
 
 export interface InboxChanges {
@@ -52,6 +52,7 @@ export interface InboxSyncState {
   cursor: InboxCursor | undefined;
   fullySynced: boolean;
   recentIds: () => string[];
+  indexedIds: () => Set<string>;
   contains: (id: string) => boolean;
 }
 

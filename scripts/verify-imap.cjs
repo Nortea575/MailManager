@@ -137,6 +137,7 @@ async function startMailFixture({
   styledReading = false,
   olderMessages = 0,
   olderUnreadMessages = 0,
+  omitUidNext = false,
   quota,
 } = {}) {
   const directory = await mkdtemp(resolve(tmpdir(), 'mailmanager-imap-'));
@@ -149,14 +150,16 @@ async function startMailFixture({
   const [key, cert] = await Promise.all([readFile(keyPath), readFile(caPath)]);
   const now = Date.now();
   const folders = folderLayout(subject, now, archive);
-  const messages = folders.get('INBOX').messages;
+  const inbox = folders.get('INBOX');
+  const messages = inbox.messages;
+  inbox.omitUidNext = omitUidNext;
   if (olderMessages) {
     const template = messages[1];
     for (let index = 0; index < olderMessages; index++) {
       messages.push({ ...template, uid: 100 + index, date: new Date(now - (60 + index) * day),
         subject: '早期邮件 ' + (index + 1), flags: index < olderUnreadMessages ? '' : template.flags });
     }
-    folders.get('INBOX').nextUid = 100 + olderMessages;
+    inbox.nextUid = 100 + olderMessages;
   }
   if (styledReading) {
     const address = styledWebAddress.replaceAll('&', '&amp;');
@@ -188,6 +191,7 @@ async function startMailFixture({
   }
   const received = [];
   const commands = [];
+  const headerFetches = [];
   const downloadedParts = [];
   const searches = [];
   const operations = [];
@@ -290,8 +294,8 @@ async function startMailFixture({
             readOnly = command === 'EXAMINE' || !folder.rights.includes('s');
             selectedId = id;
             response = '* FLAGS (\\Seen \\Deleted)\r\n* ' + folder.messages.length + ' EXISTS\r\n* 0 RECENT\r\n'
-              + '* OK [UIDVALIDITY ' + folder.uidValidity + '] Current validity\r\n'
-              + '* OK [UIDNEXT ' + folder.nextUid + '] Next identifier\r\n';
+              + '* OK [UIDVALIDITY ' + folder.uidValidity + '] Current validity\r\n';
+            if (!folder.omitUidNext) response += '* OK [UIDNEXT ' + folder.nextUid + '] Next identifier\r\n';
             status = readOnly ? 'OK [READ-ONLY]' : 'OK [READ-WRITE]';
             break;
           }
@@ -356,7 +360,10 @@ async function startMailFixture({
               if (query.includes('FLAGS')) items.push('FLAGS (' + message.flags + ')');
               if (query.includes('INTERNALDATE')) items.push('INTERNALDATE ' + quote(imapDate(message.date)));
               if (query.includes('RFC822.SIZE')) items.push('RFC822.SIZE 900');
-              if (query.includes('BODYSTRUCTURE')) items.push('BODYSTRUCTURE ' + message.structure);
+              if (query.includes('BODYSTRUCTURE')) {
+                headerFetches.push(message.uid);
+                items.push('BODYSTRUCTURE ' + message.structure);
+              }
               if (query.includes('ENVELOPE')) {
                 const name = '=?UTF-8?B?' + Buffer.from(message.subject).toString('base64') + '?=';
                 const [local, domain] = (message.sender ?? sender).split('@');
@@ -444,7 +451,7 @@ async function startMailFixture({
       imap: { host, port: imap.address().port, security: 'tls' },
       smtp: { host, port: smtp.server.address().port, security: smtpSecurity },
     },
-    credential, caPath, received, commands, downloadedParts, state, messages, folders, searches, operations,
+    credential, caPath, received, commands, headerFetches, downloadedParts, state, messages, folders, searches, operations,
     get authenticated() { return authenticated; },
     async close() {
       await Promise.all([new Promise(resolve => imap.close(resolve)), new Promise(resolve => smtp.close(resolve))]);
